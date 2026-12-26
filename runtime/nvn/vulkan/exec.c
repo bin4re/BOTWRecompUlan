@@ -68,6 +68,9 @@ static uint64_t hash_words(uint64_t h, const void *p, size_t n);
 static uint64_t stat_draws, stat_skipped, stat_passes, stat_dispatches, stat_wait_ns, stat_flushes, stat_feedback_copies;
 static uint64_t stat_dchained;  // (dispatches with no barrier before them: dchain)
 static uint64_t stat_feedback_reads;  // (attachments sampled as they are: only read, resolve_feedback)
+enum { ULAN_PAIR = 1, ULAN_PLAN = 2, ULAN_SETS = 4 };
+static unsigned ulan_opt, ulan_live;
+static uint64_t stat_paired, stat_reused, stat_allocated;
 static uint64_t stat_inplace_breaks;  // (passes ended so a draw reads a target the pass wrote: resolve_feedback)
 static uint64_t stat_upload_bytes;
 static uint64_t stat_cb_bytes[2], stat_cb_n[2], stat_cb_copied, stat_cbwin;  // (LARECOMP_LOG_CBUF_BYTES: game constant buffers bound,
@@ -537,6 +540,15 @@ void vk_pace_frame(void) {
     uint64_t p = now - last, wt = w - last_wait;
     bool first = !last;
     last = now, last_wait = w;
+#if defined(__linux__) && !defined(__ANDROID__)
+    // Alternate recording paths even on slow frames. Dynamic UBO layouts stay fixed for the process.
+    if (ulan_opt && ab_n != 0) {
+        int side = AB("ulan");
+        if (side >= 0 && !first) LOG("[ulan-ab] frame %llu opt %u period %.3f blocked %.3f\n",
+                                     (unsigned long long)renderer_present_count(), ulan_live, p / 1e6, wt / 1e6);
+        ulan_live = side == 0 ? 0 : ulan_opt;
+    }
+#endif
     extern bool g_benchmark;
     extern void benchmark_frame(double period, double busy, double game, double render, double gpu);
     if (g_benchmark && !first && p > 100000000ull) benchmark_frame(p / 1e6, (p > wt ? p - wt : 0) / 1e6, (p > wt ? p - wt : 0) / 1e6, -1, -1);  // (its window keeps these too)
@@ -1873,6 +1885,12 @@ const char *renderer_stats(void) {
              compiles, (double)stat_build_wait_ns / 1e6, (unsigned long long)stat_feedback_copies, (unsigned long long)stat_feedback_reads, (unsigned long long)stat_inplace_breaks, (double)stat_upload_bytes / 1048576.0,
              (unsigned long long)stat_pipe_binds, (unsigned long long)stat_set_binds);
     stat_feedback_copies = stat_feedback_reads = stat_inplace_breaks = stat_upload_bytes = stat_build_wait_ns = stat_pipe_binds = stat_set_binds = 0;
+    if (ulan_opt) {
+        size_t used = strlen(stats_text);
+        snprintf(stats_text + used, sizeof stats_text - used, " | paired %llu, sets reused %llu allocated %llu",
+                 (unsigned long long)stat_paired, (unsigned long long)stat_reused, (unsigned long long)stat_allocated);
+        stat_paired = stat_reused = stat_allocated = 0;
+    }
     if (getenv("LARECOMP_LOG_CBUF_BYTES")) {
         LOG("[cbuf] fixed %llu x %.1f KB, dynamic %llu x %.1f KB; copied %.1f MB; in place, patched %llu\n",
             (unsigned long long)stat_cb_n[0], stat_cb_n[0] ? stat_cb_bytes[0] / 1024.0 / stat_cb_n[0] : 0,
@@ -2010,6 +2028,15 @@ static bool gmem_miss_log_on(void) {
 
 void vk_exec_init(void) {
     prof = getenv("LARECOMP_VK_PROF") != NULL;
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (g_vk.props.vendorID == 0x13B5) {
+        const char *opt = getenv("LARECOMP_ULAN_OPT");
+        ulan_opt = opt ? strtoul(opt, NULL, 0) & 7u : 7u;
+        if (getenv("LARECOMP_NO_SET_CACHE") || getenv("LARECOMP_NO_DYN_UBO")) ulan_opt &= ~ULAN_SETS;
+        ulan_live = ulan_opt;
+        LOG("[vk] Ulan runtime mask %u (paired barriers 1, binding plans 2, descriptor reuse 4)\n", ulan_opt);
+    }
+#endif
 #ifdef __ANDROID__
     extern void vk_memfd_probe(void);
     vk_memfd_probe();  // (LARECOMP_MEMFD_PROBE=1: memfd_probe.c)
@@ -3060,7 +3087,8 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
 
 // ================================================================== programs
 #define MAX_BIND 96
-#ifdef __ANDROID__
+static bool is_ubo(VkDescriptorType t) { return t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; }
+#ifdef __linux__
 // Reflection is immutable once a program is published. Partition its bindings once, rather than scanning both
 // stages twice per draw. Only metadata is reused: live buffers, texture views and UBO contents are still resolved.
 typedef struct { uint8_t regular[MAX_BIND], deferred[MAX_BIND]; int nregular, ndeferred; } DescriptorPlan;
@@ -3070,9 +3098,9 @@ static void descriptor_plan(const VkBindingInfo *binds, int count, uint32_t set,
         const VkBindingInfo *b = &binds[i];
         if (b->set != set) continue;
         if ((b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && b->binding >= 32) ||
-            (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && b->binding < 17) || b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+            (is_ubo(b->type) && b->binding < 17) || b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
             plan->regular[plan->nregular++] = (uint8_t)i;
-        else if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+        else if (is_ubo(b->type) &&
                  (b->binding == 18 || b->binding == 19 || b->binding == GMAP_BUFFER_INDEX || b->binding == CBPATCH_BUFFER_INDEX))
             plan->deferred[plan->ndeferred++] = (uint8_t)i;
     }
@@ -3099,8 +3127,10 @@ typedef struct {
     VkShaderModule vs, fs;
     VkBindingInfo binds[MAX_BIND];
     int nbinds;
-#ifdef __ANDROID__
+#ifdef __linux__
     DescriptorPlan descriptor_plans[2];
+#endif
+#ifdef __ANDROID__
     PwProgId pw_id;
 #endif
     VkDescriptorSetLayout set_layout[2];
@@ -3120,7 +3150,7 @@ typedef struct {
 } Prog;
 
 static VkPipelineLayout make_layout(Prog *p, int nsets, VkShaderStageFlags s0, VkShaderStageFlags s1) {
-#ifdef __ANDROID__
+#ifdef __linux__
     for (int set = 0; set < nsets; set++) descriptor_plan(p->binds, p->nbinds, (uint32_t)set, &p->descriptor_plans[set]);
 #endif
     p->set_layout[0] = vk_set_layout(p->binds, p->nbinds, 0, s0);
@@ -3282,14 +3312,17 @@ static void compile_program_from_spirv(Prog *p, uint32_t *sv, size_t nv, uint32_
         signal_build_done(&p->state, 2);
         return;
     }
-#ifdef __ANDROID__
+#ifdef __linux__
     {   // Dynamic uniform buffers: every draw copies its constant buffers to a new place in transient memory, and with
         // the offsets inside the sets hardly any set matched the previous draw's - one allocated and written per stage
         // per draw (Qualcomm's driver: ~18% of the render thread). With the offsets given at bind time (stage_set),
         // draws of the same buffers and textures share their sets. The game's constant buffers first, then the
         // runtime's tables, up to the device's limit. LARECOMP_NO_DYN_UBO=1: off.
-        static int off = -1;
-        if (off < 0) off = getenv("LARECOMP_NO_DYN_UBO") != NULL;
+#ifdef __ANDROID__
+        bool off = getenv("LARECOMP_NO_DYN_UBO") != NULL;
+#else
+        bool off = !(ulan_opt & ULAN_SETS);
+#endif
         uint32_t lim = off ? 0 : g_vk.props.limits.maxDescriptorSetUniformBuffersDynamic, used = 0;
         if (lim > 64) lim = 64;  // (draw_'s offset arrays)
         for (int pass = 0; pass < 2; pass++)
@@ -4664,6 +4697,8 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
     static int always = -1;
     if (always < 0) always = getenv("LARECOMP_FEEDBACK_ALWAYS") != NULL;
     uint32_t written = draw_written | (in_pass && !st.rt_dirty ? pass_written : 0);
+    VkCommandBuffer pair_cb = VK_NULL_HANDLE;
+    VkImage pair_src = VK_NULL_HANDLE, pair_dst = VK_NULL_HANDLE;
     ShaderInfo *infos[2] = {pr->vi, pr->fi};
     for (int sg = 0; sg < 2; sg++)
         for (int i = 0; i < infos[sg]->ntex; i++) {
@@ -4747,7 +4782,10 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
             for (int k = 0; k < 8; k++) if (snap_tex[k] == t) si = k;
             TexBackend *b0 = t->backend;
             bool was_unowned = !b0 || !b0->gpu_owned;
+            // vk_tex may upload data or re-create the image. Never pair across such work.
+            VkImage old_src = (!was_unowned && !b0->pending_rgba) ? b0->image : VK_NULL_HANDLE;
             TexBackend *src = vk_tex(t, true);
+            if (!old_src || old_src != src->image || in_pass) pair_cb = VK_NULL_HANDLE;
             if (was_unowned) {
                 bool uploaded_sync = false;
                 for (int k = 0; k < st.rt.ncolor; k++) {
@@ -4774,9 +4812,24 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
             stat_feedback_copies++;
             if (ct_on()) LOG("[ct] snapshot %p %ux%u (was %s, si %d)\n", (void *)t, src->width, src->height, si >= 0 ? snap_why[si] : "new", si);
             vk_end_pass();
+            VkImage old_dst = existing ? existing->copy.image : VK_NULL_HANDLE;
             TexBackend *dst = snapshot_image(t, src);
             VkCommandBuffer cb = vk_cmd();
-            vk_full_barrier(cb);
+            // Two independent color copies in one draw can follow the same full barrier.
+            // Keep begin_pass's barrier after them. New snapshots have a layout transition.
+            bool simple = (ulan_live & ULAN_PAIR) && !g_debug_frame && !g_gpuprof_frame &&
+                          src->aspect == VK_IMAGE_ASPECT_COLOR_BIT && src->samples == 1 && src->depth == 1 &&
+                          src->layers == 1 && src->levels == 1 && src->image != dst->image;
+            if (simple && pair_cb == cb && old_dst == dst->image && src->image != pair_src &&
+                src->image != pair_dst && dst->image != pair_src && dst->image != pair_dst) {
+                stat_paired++;
+                pair_cb = VK_NULL_HANDLE;
+            } else {
+                vk_full_barrier(cb);
+                pair_cb = simple ? cb : VK_NULL_HANDLE;
+                pair_src = src->image;
+                pair_dst = dst->image;
+            }
             gp_mark(cb, "feedback snapshot %ux%u fmt %d", src->width, src->height, src->format);
             for (uint32_t lv = 0; lv < dst->levels; lv++) {
                 uint32_t w = src->width >> lv, h = src->height >> lv;
@@ -7409,14 +7462,53 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
 // viewport decision), or NULL.
 static float g_mirror_w;  // mirror mode's composite: its render target width (rscale[65].x; 0 otherwise)
 
-static bool is_ubo(VkDescriptorType t) { return t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; }
+#if defined(__linux__) && !defined(__ANDROID__)
+// Only reuse immutable graphics sets within the submission owning their descriptor pool.
+// The slot index can collide. Compare the layout and every binding before accepting a hit.
+enum { SET_CACHE_BINDINGS = 32, SET_CACHE_SLOTS = 128 };
+typedef struct { uint64_t binding_type, object, offset_or_view, range_or_layout; } SetBinding;
+typedef struct {
+    uint64_t seq;
+    VkDescriptorSetLayout layout;
+    VkDescriptorSet ds;
+    int count;
+    SetBinding bindings[SET_CACHE_BINDINGS];
+} RecentSet;
+
+static VkDescriptorSet graphics_set(VkDescriptorSetLayout layout, VkWriteDescriptorSet *w, int n) {
+    static RecentSet recent[SET_CACHE_SLOTS];
+    uint64_t seq = vk_pending_seq();
+    uintptr_t h = (uintptr_t)layout;
+    RecentSet *c = &recent[((h >> 4) ^ (h >> 13)) & (SET_CACHE_SLOTS - 1)];
+    bool same = c->seq == seq && c->layout == layout && c->count == n;
+    for (int i = 0; i < n; i++) {
+        SetBinding *b = &c->bindings[i];
+        uint64_t tag = w[i].dstBinding | ((uint64_t)w[i].descriptorType << 32);
+        const VkDescriptorImageInfo *im = w[i].pImageInfo;
+        const VkDescriptorBufferInfo *buf = w[i].pBufferInfo;
+        SetBinding key = im ? (SetBinding){tag, (uint64_t)im->sampler, (uint64_t)im->imageView, im->imageLayout}
+                            : (SetBinding){tag, (uint64_t)buf->buffer, buf->offset, buf->range};
+        if (!same || memcmp(b, &key, sizeof key)) { same = false; *b = key; }
+    }
+    if (same) { stat_reused++; prof_set_hits++; return c->ds; }
+    prof_set_miss++;
+    uint64_t t0 = prof > 0 ? plat_now_ns() : 0;
+    VkDescriptorSet ds = vk_alloc_set(layout);
+    for (int i = 0; i < n; i++) w[i].dstSet = ds;
+    if (n) vkUpdateDescriptorSets(g_vk.dev, (uint32_t)n, w, 0, NULL);
+    if (prof > 0) prof_dsw += plat_now_ns() - t0;
+    c->layout = layout; c->seq = seq; c->count = n; c->ds = ds;
+    stat_allocated++;
+    return ds;
+}
+#endif
 
 // dyn / ndyn: the set's dynamic uniform buffer offsets, in binding order (its bindings of that type: compile_program)
 static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t set, int stage, ShaderInfo *si, const float *rscale_row0,
                                  const float tint[8], uint32_t gx, uint32_t gy, uint32_t gz, const VkDescriptorImageInfo *pre_ii,
                                  uint32_t *dyn, uint32_t *ndyn) {
-#ifdef __ANDROID__
-    VkDescriptorSet ds = VK_NULL_HANDLE;  // (allocated at the end, unless this submission already wrote the same set)
+#ifdef __linux__
+    VkDescriptorSet ds = VK_NULL_HANDLE;  // allocated after checking for an identical set
 #else
     VkDescriptorSet ds = vk_alloc_set(layout);
 #endif
@@ -7431,16 +7523,18 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         const char *e = getenv("LARECOMP_VK_DESCRIPTOR_PLAN");
         planned = e && atoi(e) != 0;  // experimental: keep the measured stable path as the default
     }
-    const DescriptorPlan *plan = &p->descriptor_plans[set];
+#elif defined(__linux__)
+    bool planned = (ulan_live & ULAN_PLAN) != 0;
 #endif
-#ifdef __ANDROID__
+#ifdef __linux__
+    const DescriptorPlan *plan = &p->descriptor_plans[set];
     float rs[66][4];  // (filled when the shader has the table: binding 18 below)
 #else
     float rs[66][4] = {{1, 1, 0, 0}};  // ([65]: mirror mode, renderer.m)
     if (rscale_row0) memcpy(rs[0], rscale_row0, 16);
     rs[65][0] = g_mirror_w;
 #endif
-#ifdef __ANDROID__
+#ifdef __linux__
     int regular_count = planned ? plan->nregular : p->nbinds;
     for (int i = 0; i < regular_count; i++) {
         VkBindingInfo *b = &p->binds[planned ? plan->regular[i] : i];
@@ -7492,7 +7586,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         }
         n++;
     }
-#ifdef __ANDROID__
+#ifdef __linux__
     int deferred_count = planned ? plan->ndeferred : p->nbinds;
     for (int i = 0; i < deferred_count; i++) {
         VkBindingInfo *b = &p->binds[planned ? plan->deferred[i] : i];
@@ -7520,7 +7614,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
             bi[n] = ubo_span(vk_transient_copy(gmap_tab, sizeof gmap_tab, 256), sizeof gmap_tab);
 #endif
         } else if (b->binding == 18) {
-#ifdef __ANDROID__
+#ifdef __linux__
             memset(rs, 0, sizeof rs);
             rs[0][0] = rs[0][1] = 1;  // ([65]: mirror mode, renderer.m)
             if (rscale_row0) memcpy(rs[0], rscale_row0, 16);
@@ -7581,6 +7675,12 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         return ds;
     }
 #else
+#ifdef __linux__
+    if ((ulan_live & ULAN_SETS) && stage != 5 && n <= SET_CACHE_BINDINGS) return graphics_set(layout, w, n);
+    ds = vk_alloc_set(layout);
+    for (int i = 0; i < n; i++) w[i].dstSet = ds;
+    if (stage != 5) stat_allocated++;
+#endif
     if (n) vkUpdateDescriptorSets(g_vk.dev, (uint32_t)n, w, 0, NULL);
     return ds;
 #endif
