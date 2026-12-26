@@ -2598,10 +2598,11 @@ static void begin_pass(void) {
         }
 #endif
         bool bc_shadow = v != VK_NULL_HANDLE;
-        if (!v) v = vk_view(t, &st.rt.cview[i], st.rt.has_cview[i], true, TEXTYPE_2D);
+        AttachmentViewInfo att;
+        if (!v) v = vk_view(t, &st.rt.cview[i], st.rt.has_cview[i], &att, TEXTYPE_2D);
         TexBackend *b = t->backend;
         if (!v) continue;
-        if (!vf) {
+        if (!bc_shadow) {
             bool view_fmt = st.rt.has_cview[i] && (st.rt.cview[i].setmask & 4);
             if (view_fmt && vk_format(t->format) != b->format && rt_kind(st.rt.cview[i].format) != rt_kind(t->format)) {
                 // Through a view of another output type (the draws' shaders follow it: rt_format) into an image made
@@ -2611,8 +2612,8 @@ static void begin_pass(void) {
                                     t->width, t->height, t->format, st.rt.cview[i].format, b->format);
                 continue;
             }
-            vf = view_fmt && vk_format(t->format) == b->format ? vk_format(st.rt.cview[i].format) : b->format;
-            ew = level_extent(b->width, lv), eh = level_extent(b->height, lv);
+            vf = att.format;
+            ew = att.width; eh = att.height;
         }
         ca[i].imageView = v;
         if (i < 8) { att_ew[i] = ew; att_eh[i] = eh; }
@@ -2653,7 +2654,8 @@ static void begin_pass(void) {
     bool has_d = false, has_s = false;
     if (st.rt.depth) {
         renderer_mark_gpu_owned(st.rt.depth);
-        VkImageView v = vk_view(st.rt.depth, &st.rt.dview, st.rt.has_dview, true, TEXTYPE_2D);
+        AttachmentViewInfo att;
+        VkImageView v = vk_view(st.rt.depth, &st.rt.dview, st.rt.has_dview, &att, TEXTYPE_2D);
         TexBackend *b = st.rt.depth->backend;
         if (v && renderer_format_is_depth(st.rt.depth->format)) {
             VkRenderingAttachmentInfo a = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = v,
@@ -2661,8 +2663,7 @@ static void begin_pass(void) {
                                            .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
             if (b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) { da = a; has_d = true; pass_depth = b->format; }
             if (b->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) { sa = a; has_s = true; pass_stencil = b->format; }
-            uint32_t lv = st.rt.has_dview && (st.rt.dview.setmask & 1) ? st.rt.dview.base_level : 0;
-            uint32_t ew = level_extent(b->width, lv), eh = level_extent(b->height, lv);
+            uint32_t ew = att.width, eh = att.height;
             if (!w) { renderer_texture_scale(st.rt.depth, &pass_sx, &pass_sy); w = ew; }
             if (ew < minw) minw = ew;
             if (eh < minh) minh = eh;
@@ -7341,7 +7342,7 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
                 tfmt = memo[ms].tfmt;
             } else {
                 NvnTexture *rt = naliases ? alias_read(e->tex) : e->tex;
-                view = vk_view(rt, &e->view, e->has_view, false, st_->type);
+                view = vk_view(rt, &e->view, e->has_view, NULL, st_->type);
                 tfmt = rt && rt->backend ? vk_sampled_format(rt, &e->view, e->has_view) : VK_FORMAT_UNDEFINED;
                 memo[ms].tex = e->tex; memo[ms].vh = vh; memo[ms].frame = frame; memo[ms].gen = vk_view_gen;
                 memo[ms].type = (uint8_t)st_->type; memo[ms].has_view = e->has_view; memo[ms].tfmt = tfmt; memo[ms].view = view;

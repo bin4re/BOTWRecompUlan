@@ -480,6 +480,20 @@ static VkFormat resolve_tex_format(const NvnTexture *t, VkFormat *bc_vf_out, boo
     return vf;
 }
 
+static bool compressed_format(VkFormat fmt) {
+    return fmt >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && fmt <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
+}
+
+// The classic render-pass path sets g_vk.api to 1.0 even on a Vulkan 1.3 device.
+static bool block_attachment_image(const VkPhysicalDeviceProperties *props, VkFormat fmt, VkImageType type, uint32_t samples) {
+#if defined(__linux__) && !defined(__ANDROID__)
+    return props->vendorID == 0x13B5 && props->apiVersion >= VK_API_VERSION_1_1 &&
+           compressed_format(fmt) && samples == 1 && type != VK_IMAGE_TYPE_1D;
+#else
+    return false;
+#endif
+}
+
 static void create_image(NvnTexture *t, TexBackend *b) {
     b->scalable = b->rs_group != RS_NONE;
     b->sx = g_rs[b->rs_group][0];
@@ -547,7 +561,14 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     VkFormat listed[2] = {vf, twin};
     VkImageFormatListCreateInfo fl = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, .viewFormatCount = 2,
                                       .pViewFormats = listed};
-    bool fixed = rt_list && !depthfmt && (t->flags & 8) && (!twin || g_vk.api >= VK_API_VERSION_1_2);
+    // On Linux Mali the guest may later render into a native BC image as one integer texel per block.
+    // A sampled view keeps the compressed format and must not inherit COLOR_ATTACHMENT usage.
+    b->block_views = block_attachment_image(&g_vk.props, vf, type, samples);
+    if (b->block_views) {
+        flags |= VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    }
+    bool fixed = !b->block_views && rt_list && !depthfmt && (t->flags & 8) && (!twin || g_vk.api >= VK_API_VERSION_1_2);
     b->fixed_fmt = fixed;
     b->view_alt = fixed ? twin : VK_FORMAT_UNDEFINED;
     if (!depthfmt && (!fixed || twin))
@@ -591,7 +612,9 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         ci.format = vf = VK_FORMAT_R8G8B8A8_UNORM;
         ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        ci.flags &= ~VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+        ci.flags &= ~(VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+                      VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
+        b->block_views = false;
         ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, ci.pNext = NULL, b->fixed_fmt = false;
         VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, NULL));
         depthfmt = false;
@@ -604,7 +627,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
                  : t->target == 8 ? VK_IMAGE_VIEW_TYPE_CUBE : t->target == 9 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
                  : layers > 1 || t->target == 4 || t->target == 6 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
     vk_image_init_layout(vk_upload_cmd(), b->image, b->aspect);
-    if (b->scalable && !depthfmt) {  // (made again at a new scale: no stale memory in what frames keep)
+    if (b->scalable && !depthfmt && !compressed_format(vf)) {  // (made again at a new scale: no stale memory in what frames keep)
         VkClearColorValue zero = {{0}};
         VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
         vkCmdClearColorImage(vk_upload_cmd(), b->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rg);
@@ -619,7 +642,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         VkImageSubresourceRange rg = {b->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
         vkCmdClearDepthStencilImage(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rg);
     }
-    if (depthfmt || (ci.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+    if (depthfmt || ((ci.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !compressed_format(vf))) {
         // Render-target-capable color images start zeroed too: BOTW draws its UI layers over what the target held
         // without clearing it (on the Switch: the memory's old contents, zeros at first), and a new target's
         // VkImage held whatever memory the driver recycled - colored noise behind the save list (Turnip).
@@ -1456,6 +1479,8 @@ VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uin
     prof_views_created++;
     VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = b->image, .viewType = type,
                                 .format = fmt, .components = sw, .subresourceRange = {aspect, lv0, nlv, ly0, nly}};
+    VkImageViewUsageCreateInfo sampled = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = VK_IMAGE_USAGE_SAMPLED_BIT};
+    if (b->block_views && compressed_format(fmt)) vi.pNext = &sampled;
     VkImageView v;
     if (vkCreateImageView(g_vk.dev, &vi, NULL, &v) != VK_SUCCESS) {
         static int nfail;
@@ -1537,8 +1562,21 @@ VkFormat vk_sampled_format(NvnTexture *t, const NvnTextureView *v, bool has_view
     return view_format(vf, bc_vf, asp, false, VK_FORMAT_UNDEFINED, t, v, has_view, false);
 }
 
-VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool render, int want_textype) {
-    TexBackend *b = vk_tex(t, render);
+// Vulkan measures an uncompressed view of a compressed mip in whole blocks. Minify first,
+// then round up (including the partial last block). Decoded images already use ordinary pixels.
+static AttachmentViewInfo attachment_info(const TexBackend *b, VkFormat fmt, uint32_t lv, const FormatInfo *fi) {
+    uint32_t w = b->width >> lv, h = b->height >> lv;
+    if (!w) w = 1;
+    if (!h) h = 1;
+    if (compressed_format(b->format) && !compressed_format(fmt)) {
+        w = 1 + (w - 1) / fi->bw;
+        h = 1 + (h - 1) / fi->bh;
+    }
+    return (AttachmentViewInfo){fmt, w, h};
+}
+
+VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, AttachmentViewInfo *render, int want_textype) {
+    TexBackend *b = vk_tex(t, render != NULL);
     if (!has_view) v = NULL;
 #ifdef __ANDROID__
     VkFormat bc_vf = b->bc_vf;
@@ -1561,6 +1599,22 @@ VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool 
     if (ly0 >= b->layers) ly0 = b->layers - 1;
     if (ly0 + nly > b->layers) nly = b->layers - ly0;
     if (render) {
+        const FormatInfo *fi = nvn_format_info(t->format);
+        if (compressed_format(b->format)) {
+            const FormatInfo *view = v && (v->setmask & 4) ? nvn_format_info(v->format) : NULL;
+            if (!view || fi->kind != FMT_COMPRESSED || view->kind != FMT_COLOR || view->bpb != fi->bpb ||
+                !fmt || compressed_format(fmt) || !format_supports(fmt, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+                static int nbad;
+                if (nbad++ < 4) LOG("[vk] incompatible compressed attachment: image %d view %d\n", b->format, fmt);
+                return VK_NULL_HANDLE;
+            }
+        }
+        *render = attachment_info(b, fmt, lv0, fi);
+        if (b->block_views) {
+            static int nblock;
+            if (nblock++ < 12) LOG("[vk] block attachment: %ux%u fmt %d mip %u -> %ux%u fmt %d\n",
+                                   b->width, b->height, b->format, lv0, render->width, render->height, fmt);
+        }
         if (b->base_type == VK_IMAGE_VIEW_TYPE_3D) {
             // A 3D target: one slice (the view's layer is its depth index at that level) as a 2D view - the image is
             // made 2D_ARRAY_COMPATIBLE. BOTW draws its colour LUT so (8x8x8, the 8 slices as the 8 targets of one draw:
