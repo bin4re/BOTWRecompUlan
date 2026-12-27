@@ -83,6 +83,11 @@ static uint64_t prof_dsw, prof_cbuf, prof_set_hits, prof_set_miss;  // (sets: dr
 static uint64_t prof_exec, prof_draw, prof_sets, prof_vtx, prof_submit, prof_pre, prof_key, prof_dyn, prof_tex, prof_up, prof_gpu;
 static VkQueryPool prof_qp;
 static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) never reset: hitch log
+// Linux Mali: byte-checked fragment hashes, submission-local range cache, early queue work.
+enum { U3_SHADER = 1, U3_UPLOAD = 2, U3_EARLY = 4 };
+static unsigned ulan3, early_us;
+static uint64_t early_start, early_draws, early_frame, early_count;
+static uint64_t hash_hits, hash_misses, prefix_bytes, guest_hits, update_checks, update_calls, early_total;
 #ifdef __ANDROID__
 uint64_t vk_cum_wait_ns(void) { return cum_wait; }  // (the performance overlay: time spent waiting on the GPU)
 #endif
@@ -946,6 +951,7 @@ VkCommandBuffer vk_cmd(void) {
     Sub *s = sub();
     if (!s->main_begun) {
         begin_cb(s, &s->main, &s->main_begun);
+        if (early_us) { early_start = plat_now_ns(); early_draws = cum_draws; }
         ss_forget();  // (a new command buffer starts with no state)
         if (vk_counter_mode() == 2) {  // this slot's timing counter queries (reset outside any render pass)
             CounterQ *q = &cq[cur_sub];
@@ -1411,27 +1417,76 @@ static VkSpan copy_dedupe(int slot, const void *data, uint64_t size, uint64_t al
 
 // Guest memory copied once per submission: draws binding the same range share the copy.
 #define GCOPY_TAB 4096
+_Static_assert(GCOPY_TAB == 4096, "12-bit index and 64x64 slot bitmap");
 static struct { uint64_t addr, size, seq; VkSpan span; } gcopy[GCOPY_TAB];
 static uint16_t gcopy_active[GCOPY_TAB];
 static int gcopy_nactive;
 static uint64_t gcopy_active_seq;
+// Reverse index of copies overlapping 16 KiB guest pages. Page aliases and old slot
+// bits only cost a range check. The sequence and exact half-open range decide validity.
+typedef struct { uint64_t seq, nonempty, slots[GCOPY_TAB / 64]; } CopyPage;
+static CopyPage copy_pages[257]; // bucket 256 also covers large vertex spans
+static void copy_track(unsigned bucket, unsigned slot, uint64_t seq) {
+    CopyPage *p = &copy_pages[bucket];
+    if (p->seq != seq) { p->seq = seq; p->nonempty = 0; }
+    unsigned word = slot >> 6;
+    uint64_t bit = 1ull << word;
+    if (!(p->nonempty & bit)) { p->nonempty |= bit; p->slots[word] = 0; }
+    p->slots[word] |= 1ull << (slot & 63);
+}
+static void copy_invalidate_page(unsigned bucket, uint64_t seq, uint64_t lo, uint64_t hi) {
+    CopyPage *p = &copy_pages[bucket];
+    if (p->seq != seq) return;
+    for (uint64_t words = p->nonempty; words; words &= words - 1) {
+        unsigned word = __builtin_ctzll(words);
+        for (uint64_t bits = p->slots[word]; bits; bits &= bits - 1) {
+            unsigned s = 64 * word + __builtin_ctzll(bits);
+            update_checks++;
+            if (gcopy[s].seq == seq && gcopy[s].addr < hi && lo < gcopy[s].addr + gcopy[s].size)
+                gcopy[s].seq = 0;
+        }
+    }
+}
 static uint64_t gcopy_gen;  // bumped to drop every shared copy (guest memory written mid-list)
 static void cbwin_cache_drop(void);
 static void guest_copy_flush(void) { gcopy_gen++; gcopy_nactive = 0; cbwin_cache_drop(); }
 static void guest_copy_invalidate(uint64_t lo, uint64_t hi) {
     uint64_t seq = vk_pending_seq() + (gcopy_gen << 40);
-    if (gcopy_active_seq != seq) return;
-    for (int i = 0; i < gcopy_nactive; i++) {
+    if (gcopy_active_seq != seq || hi <= lo) return;
+    update_calls++;
+    if (ulan3 & U3_UPLOAD) {
+        uint64_t first = lo >> 14, last = (hi - 1) >> 14;
+        for (uint64_t i = first; i <= last && i - first < 256; i++) copy_invalidate_page(i & 255, seq, lo, hi);
+        copy_invalidate_page(256, seq, lo, hi);
+        return;
+    }
+    // Drop invalidated slots from the active list: repeated writes must not fill it with duplicates.
+    for (int i = gcopy_nactive - 1; i >= 0; i--) {
         uint16_t s = gcopy_active[i];
-        if (gcopy[s].seq == seq && gcopy[s].addr < hi && lo < gcopy[s].addr + gcopy[s].size) gcopy[s].seq = 0;
+        if (gcopy[s].seq == seq && gcopy[s].addr < hi && lo < gcopy[s].addr + gcopy[s].size) {
+            gcopy[s].seq = 0;
+            gcopy_active[i] = gcopy_active[--gcopy_nactive];
+        }
     }
 }
 static VkSpan guest_copy(uint64_t addr, uint64_t size) {
     uint64_t seq = vk_pending_seq() + (gcopy_gen << 40), h = (addr * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full);
     if (gcopy_active_seq != seq) { gcopy_active_seq = seq; gcopy_nactive = 0; }
-    uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (GCOPY_TAB - 1);
-    if (gcopy[slot].seq == seq && gcopy[slot].addr == addr && gcopy[slot].size == size) return gcopy[slot].span;
-    if (gcopy[slot].seq != seq && gcopy_nactive < GCOPY_TAB) gcopy_active[gcopy_nactive++] = (uint16_t)slot;
+    bool indexed = (ulan3 & U3_UPLOAD) != 0;
+    uint32_t slot = indexed ? (uint32_t)((addr * 0x9E3779B97F4A7C15ull) >> 52) : (uint32_t)(h ^ (h >> 32)) & (GCOPY_TAB - 1);
+    // Both clients use a read-only span with a separate requested length. A shorter
+    // binding can share the previous prefix until any part of the full copy changes.
+    if (gcopy[slot].seq == seq && gcopy[slot].addr == addr &&
+        (gcopy[slot].size == size || (indexed && gcopy[slot].size > size))) {
+        guest_hits++;
+        if (gcopy[slot].size > size) prefix_bytes += size;
+        return gcopy[slot].span;
+    }
+    if (indexed) {
+        uint64_t first = addr >> 14, last = (addr + (size ? size - 1 : 0)) >> 14;
+        if (last - first > 4) copy_track(256, slot, seq);
+        else for (uint64_t i = first; i <= last; i++) copy_track(i & 255, slot, seq);
+    } else if (gcopy[slot].seq != seq && gcopy_nactive < GCOPY_TAB) gcopy_active[gcopy_nactive++] = (uint16_t)slot;
     VkSpan s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
     stat_cb_copied += size;
     gcopy[slot].addr = addr; gcopy[slot].size = size; gcopy[slot].seq = seq; gcopy[slot].span = s;
@@ -1892,6 +1947,11 @@ const char *renderer_stats(void) {
         stat_paired = stat_reused = stat_allocated = 0;
     }
     if (getenv("LARECOMP_LOG_CBUF_BYTES")) {
+        LOG("[r3] hashHits %llu misses %llu guestHits %llu prefixBytes %llu invalidations %llu checks %llu early %llu\n",
+            (unsigned long long)hash_hits,(unsigned long long)hash_misses,(unsigned long long)guest_hits,
+            (unsigned long long)prefix_bytes,(unsigned long long)update_calls,(unsigned long long)update_checks,
+            (unsigned long long)early_total);
+        hash_hits = hash_misses = guest_hits = prefix_bytes = update_calls = update_checks = early_total = 0;
         LOG("[cbuf] fixed %llu x %.1f KB, dynamic %llu x %.1f KB; copied %.1f MB; in place, patched %llu\n",
             (unsigned long long)stat_cb_n[0], stat_cb_n[0] ? stat_cb_bytes[0] / 1024.0 / stat_cb_n[0] : 0,
             (unsigned long long)stat_cb_n[1], stat_cb_n[1] ? stat_cb_bytes[1] / 1024.0 / stat_cb_n[1] : 0,
@@ -2035,6 +2095,12 @@ void vk_exec_init(void) {
         if (getenv("LARECOMP_NO_SET_CACHE") || getenv("LARECOMP_NO_DYN_UBO")) ulan_opt &= ~ULAN_SETS;
         ulan_live = ulan_opt;
         LOG("[vk] Ulan runtime mask %u (paired barriers 1, binding plans 2, descriptor reuse 4)\n", ulan_opt);
+        const char *u3 = getenv("LARECOMP_ULAN3"), *split = getenv("LARECOMP_ULAN3_SPLIT_US");
+        const char *tile_mode = getenv("LARECOMP_ULAN_TILE");
+        ulan3 = u3 ? strtoul(u3, NULL, 0) & 7u : 7u;
+        early_us = (ulan3 & U3_EARLY) ? (split ? strtoul(split, NULL, 0) : 9000) : 0;
+        if (tile_mode && (!strcmp(tile_mode, "direct") || !strcmp(tile_mode, "verify"))) early_us = 0;
+        LOG("[r3] mask %u early_us %u\n", ulan3, early_us);
     }
 #endif
 #ifdef __ANDROID__
@@ -8156,7 +8222,7 @@ static void draw_(CmdRec *r, bool indexed) {
         uint64_t fs = st.program->stages[1].code_addr;
         if (fs != last_fs) {
             last_fs = fs;
-#ifdef __ANDROID__
+#ifdef __linux__
             // (memoized per shader address, checked against a copy of its bytes: the byte-serial hash on every
             // fragment-shader change was ~40% of draw_)
             // (1024 slots: BOTW draws a few hundred fragment shaders a frame, and 64 kept colliding)
@@ -8164,8 +8230,12 @@ static void draw_(CmdRec *r, bool indexed) {
             const void *code = (const void *)(uintptr_t)(fs + 0x30);
             unsigned i = (unsigned)((fs * 0x9E3779B97F4A7C15ull) >> 54);
             if (!fs) last_hash = 0;
-            else if (fsh[i].addr == fs && !memcmp(fsh[i].code, code, 0x200)) last_hash = fsh[i].hash;
+#ifndef __ANDROID__
+            else if (!(ulan3 & U3_SHADER)) last_hash = hmix(1469598103934665603ull, code, 0x200);
+#endif
+            else if (fsh[i].addr == fs && !memcmp(fsh[i].code, code, 0x200)) { last_hash = fsh[i].hash; hash_hits++; }
             else {
+                hash_misses++;
                 last_hash = hmix(1469598103934665603ull, code, 0x200);
                 fsh[i].addr = fs, fsh[i].hash = last_hash;
                 memcpy(fsh[i].code, code, 0x200);
@@ -9958,6 +10028,22 @@ static void split_long_pass(void) {
 #endif
 }
 
+// Only submit at a real target change. Do not cut a pass in two or dispatch from a
+// partially prepared draw. Limit the number of in-flight chunks and leave menus alone.
+static void submit_at_target_change(void) {
+    if (!early_us || !in_pass || g_debug_frame || g_gpuprof_frame ||
+        cum_draws - early_draws < 128 || !subs[cur_sub].main_begun ||
+        plat_now_ns() - early_start < (uint64_t)early_us * 1000) return;
+    uint64_t frame = renderer_present_count();
+    extern bool widescreen_world_play(void), framepace_in_event(void);
+    if (g_game_version != 190 || !g_scene_frame || frame - g_scene_frame > 1 || no_chunks_now() ||
+        !widescreen_world_play() || framepace_in_event() || AB("early") == 0) return;
+    if (early_frame != frame) { early_frame = frame; early_count = 0; }
+    if (early_count >= 3) return;
+    renderer_submit();
+    early_count++; early_total++;
+}
+
 static void exec_list(uint64_t handle, int depth) {
     uint64_t p = handle;
     for (int guard = 0; guard < 10000000; guard++) {
@@ -10046,8 +10132,10 @@ static void exec_list(uint64_t handle, int depth) {
             st.rt.has_dview = rt->has_dview;
             static int always = -1;
             if (always < 0) always = getenv("LARECOMP_VK_PASS_RESTART") != NULL;
-            if (always || memcmp(&prev, &st.rt, sizeof prev)) {
+            bool changed = memcmp(&prev, &st.rt, sizeof prev) != 0;
+            if (always || changed) {
                 if (in_pass && !st.rt_dirty) prof_dirty[3]++;
+                if (early_us && changed) submit_at_target_change();
                 st.rt_dirty = true;
                 snapshots_flush_fb_dirty("rt-change");
             }
