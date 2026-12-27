@@ -74,6 +74,11 @@ typedef struct {
     VkImageView sc_views[VK_MAX_SWAP_IMAGES];
 } VkG;
 extern VkG g_vk;
+extern int vk_tile_mode; // Linux Mali only: 0 snapshots, 1 compare both reads, 2 tested decal variants
+static inline bool vk_tile_pass(uint32_t n, const VkFormat *c, VkSampleCountFlagBits samples) {
+    return vk_tile_mode && n == 6 && samples == 1 && c[1] == VK_FORMAT_R8G8B8A8_SRGB &&
+           c[3] == VK_FORMAT_R8G8B8A8_UNORM && !c[2] && !c[4];
+}
 void vk_shader_build_report(const char *where);
 
 // ---- rendering: dynamic rendering, or classic render passes without it (rpcompat.c)

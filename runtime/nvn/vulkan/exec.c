@@ -33,6 +33,7 @@
 #include "../../hle.h"
 #include "../../kernel.h"
 #include "shaders.h"
+#include "ulan_tile.h"
 #include "shader_meta_cache.h"
 #include "vk.h"
 #define CBWIN_SPAN_TYPE
@@ -71,6 +72,12 @@ static uint64_t stat_feedback_reads;  // (attachments sampled as they are: only 
 enum { ULAN_PAIR = 1, ULAN_PLAN = 2, ULAN_SETS = 4 };
 static unsigned ulan_opt, ulan_live;
 static uint64_t stat_paired, stat_reused, stat_allocated;
+int vk_tile_mode;
+static VkImageView tile_views[2];
+static VkBuffer tile_buffer;
+static VmaAllocation tile_mem;
+static const uint32_t *tile_results;
+static uint64_t tile_seen, tile_used;
 static uint64_t stat_inplace_breaks;  // (passes ended so a draw reads a target the pass wrote: resolve_feedback)
 static uint64_t stat_upload_bytes;
 static uint64_t stat_cb_bytes[2], stat_cb_n[2], stat_cb_copied, stat_cbwin;  // (LARECOMP_LOG_CBUF_BYTES: game constant buffers bound,
@@ -1103,6 +1110,12 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     }
 #endif
     if (s->ts) vkCmdWriteTimestamp2(s->main, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, prof_qp, (uint32_t)cur_sub * 2 + 1);
+    if (tile_results) {
+        VkMemoryBarrier readback = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                                    .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+        vkCmdPipelineBarrier(s->main, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &readback, 0, NULL, 0, NULL);
+    }
     VK_CHECK(vkEndCommandBuffer(s->main));
     cbs[n++] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s->main};
     VkSemaphoreSubmitInfo sig[2] = {{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_vk.timeline,
@@ -1224,9 +1237,9 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
             VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32768}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096},
                                             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768},
                                             {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1024},
-                                            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768}};
+                                            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768}, {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 2048}};
             VkDescriptorPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 8192,
-                                             .poolSizeCount = 6, .pPoolSizes = sizes};
+                                             .poolSizeCount = vk_tile_mode ? 7 : 6, .pPoolSizes = sizes};
             VK_CHECK(vkCreateDescriptorPool(g_vk.dev, &ci, NULL, &s->pools[s->npools++]));
         }
         VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -1924,6 +1937,17 @@ uint64_t vk_skipped_building_total(void) { return stat_skipped_building; }
 uint64_t vk_compiles_total(void) { return compiles_before + (uint64_t)atomic_load(&stat_compiles); }
 
 const char *renderer_stats(void) {
+    if (vk_tile_mode && tile_seen) {
+        LOG("[tile] candidates %llu used %llu\n",(unsigned long long)tile_seen,(unsigned long long)tile_used);
+        tile_seen = tile_used = 0;
+        if (tile_results && vkDeviceWaitIdle(g_vk.dev)==VK_SUCCESS) {
+            vmaInvalidateAllocation(g_vk.vma,tile_mem,0,VK_WHOLE_SIZE);
+            for(unsigned k=0;k<6;k++) {
+                const uint32_t *r=tile_results+k*4;
+                if(r[0]) LOG("[tile-check] profile %u input %u total %u uv %u unequal %u delta %u\n",k/2+1,k%2,r[0],r[1],r[2],r[3]);
+            }
+        }
+    }
     static int dumps;
     if (dumps++ < 3) {
         LOG("[vk] command counts:");
@@ -2090,16 +2114,46 @@ void vk_exec_init(void) {
     prof = getenv("LARECOMP_VK_PROF") != NULL;
 #if defined(__linux__) && !defined(__ANDROID__)
     if (g_vk.props.vendorID == 0x13B5) {
+        // Auto only on the tested PanVK family. LARECOMP_ULAN_TILE=off keeps the
+        // original snapshot path. "verify" compares both reads and stalls for readback.
+        const char *tile = getenv("LARECOMP_ULAN_TILE");
+        if (!tile && !g_vk.dyn_render && g_vk.props.apiVersion >= VK_API_VERSION_1_2 &&
+            strstr(g_vk.props.deviceName, "G610")) {
+            VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+            VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver};
+            vkGetPhysicalDeviceProperties2(g_vk.phys, &props);
+            if (driver.driverID == VK_DRIVER_ID_MESA_PANVK) tile = "direct";
+        }
+        if (tile && !g_vk.dyn_render && strstr(g_vk.props.deviceName,"G610") &&
+            !getenv("LARECOMP_FEEDBACK_INPLACE") && !getenv("LARECOMP_NO_FEEDBACK") &&
+            !getenv("LARECOMP_FEEDBACK_ALWAYS") && !getenv("LARECOMP_FEEDBACK_COPY") &&
+            !getenv("LARECOMP_NO_SNAPSHOT_REUSE") && !getenv("LARECOMP_VK_NO_PASS_BARRIER") &&
+            g_vk.props.limits.maxPerStageDescriptorInputAttachments >= 2 &&
+            g_vk.props.limits.maxDescriptorSetInputAttachments >= 2) {
+            vk_tile_mode = !strcmp(tile,"verify") ? 1 : !strcmp(tile,"direct") ? 2 : 0;
+            if (vk_tile_mode==1) {
+                VkPhysicalDeviceFeatures feat; vkGetPhysicalDeviceFeatures(g_vk.phys,&feat);
+                VkBufferCreateInfo bi={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=96,.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+                VmaAllocationCreateInfo ai={.usage=VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                    .flags=VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT|VMA_ALLOCATION_CREATE_MAPPED_BIT};
+                VmaAllocationInfo info;
+                if (!feat.fragmentStoresAndAtomics || vmaCreateBuffer(g_vk.vma,&bi,&ai,&tile_buffer,&tile_mem,&info)!=VK_SUCCESS) vk_tile_mode=0;
+                else {
+                    memset(info.pMappedData,0,96); vmaFlushAllocation(g_vk.vma,tile_mem,0,VK_WHOLE_SIZE);
+                    tile_results=info.pMappedData;
+                }
+            }
+            LOG("[tile] mode %d\n",vk_tile_mode);
+        }
         const char *opt = getenv("LARECOMP_ULAN_OPT");
         ulan_opt = opt ? strtoul(opt, NULL, 0) & 7u : 7u;
         if (getenv("LARECOMP_NO_SET_CACHE") || getenv("LARECOMP_NO_DYN_UBO")) ulan_opt &= ~ULAN_SETS;
         ulan_live = ulan_opt;
         LOG("[vk] Ulan runtime mask %u (paired barriers 1, binding plans 2, descriptor reuse 4)\n", ulan_opt);
         const char *u3 = getenv("LARECOMP_ULAN3"), *split = getenv("LARECOMP_ULAN3_SPLIT_US");
-        const char *tile_mode = getenv("LARECOMP_ULAN_TILE");
         ulan3 = u3 ? strtoul(u3, NULL, 0) & 7u : 7u;
         early_us = (ulan3 & U3_EARLY) ? (split ? strtoul(split, NULL, 0) : 9000) : 0;
-        if (tile_mode && (!strcmp(tile_mode, "direct") || !strcmp(tile_mode, "verify"))) early_us = 0;
+        if (vk_tile_mode == 1) early_us = 0;
         LOG("[r3] mask %u early_us %u\n", ulan3, early_us);
     }
 #endif
@@ -2840,6 +2894,11 @@ static void begin_pass(void) {
     }
     vk_begin_rendering(cb, &ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
                        (VkSampleCountFlagBits)pass_samples);
+    if (vk_tile_mode) {
+        bool ok=vk_tile_pass(pass_ncolor,pass_color,pass_samples);
+        tile_views[0]=ok?ca[1].imageView:VK_NULL_HANDLE;
+        tile_views[1]=ok?ca[3].imageView:VK_NULL_HANDLE;
+    }
     if (g_debug_frame) pass_dump_b = st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->backend : NULL;
     pass_dump_layer = ~0u;
     if (g_debug_frame && !pass_dump_b && st.rt.depth && st.rt.depth->backend) {  // depth only (shadow maps)
@@ -3163,7 +3222,7 @@ static void descriptor_plan(const VkBindingInfo *binds, int count, uint32_t set,
     for (int i = 0; i < count; i++) {
         const VkBindingInfo *b = &binds[i];
         if (b->set != set) continue;
-        if ((b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && b->binding >= 32) ||
+        if (b->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT || (b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && b->binding >= 32) ||
             (is_ubo(b->type) && b->binding < 17) || b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
             plan->regular[plan->nregular++] = (uint8_t)i;
         else if (is_ubo(b->type) &&
@@ -3202,6 +3261,7 @@ typedef struct {
     VkDescriptorSetLayout set_layout[2];
     VkPipelineLayout layout;
     bool vs_uses_vid;
+    unsigned tile_variant, tile_candidate;
     uint32_t fs_out_mask;  // fi->out_mask: the render targets the fragment shader writes (read by every draw; in
                            // ShaderInfo it sits 1.4 KB in, past the 64 textures - a cache miss each draw, ~7% of the
                            // render thread on the POCO F7 Ultra: draw_writes)
@@ -3367,6 +3427,19 @@ static void compile_program_from_spirv(Prog *p, uint32_t *sv, size_t nv, uint32_
 #endif
     p->nbinds = vk_reflect(sv, nv, p->binds, MAX_BIND);
     p->nbinds += vk_reflect(sf, nf, p->binds + p->nbinds, MAX_BIND - p->nbinds);
+    if (p->tile_variant) {
+        unsigned found=0;
+        for (int i=0;i<p->nbinds;i++) {
+            VkBindingInfo *b=&p->binds[i];
+            if (b->set!=1) continue;
+            if ((b->binding==96 || b->binding==97) && b->type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
+                b->type=VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+                found |= 1u<<(b->binding-96);
+            }
+            if (b->binding==98 && b->type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) found |= 4;
+        }
+        if (found!=(vk_tile_mode==1?7u:3u)) { free(sv); free(sf); signal_build_done(&p->state,2); return; }
+    }
     p->vs = vk_module(sv, nv);
     p->fs = vk_module(sf, nf);
     free(sv);
@@ -3422,10 +3495,20 @@ static void compile_program(void *arg) {
     uint64_t vs_spv_h = 0, fs_spv_h = 0;
     uint32_t *sv = vk_glsl_to_spirv_ex(p->vi->msl, STAGE_VERTEX, "vs", &nv, &vs_spv_h);
     uint32_t *sf = sv ? vk_glsl_to_spirv_ex(p->fi->msl, STAGE_FRAGMENT, "fs", &nf, &fs_spv_h) : NULL;
+    if (vk_tile_mode && sf) {
+        p->tile_candidate=tile_profile(fs_spv_h);
+        if (p->tile_variant) {
+            char *glsl=p->tile_candidate==p->tile_variant ? tile_glsl(p->fi->msl,p->tile_variant,vk_tile_mode==1) : NULL;
+            free(sf);
+            sf=glsl?vk_glsl_to_spirv(glsl,STAGE_FRAGMENT,"tile",&nf):NULL;
+            free(glsl);
+            LOG("[tile] profile %u shader %s\n",p->tile_variant,sf?"ready":"fallback");
+        }
+    }
     // Translation metadata and Vulkan modules remain cached, but their source is no longer needed.
     free(p->vi->msl); p->vi->msl = NULL;
     free(p->fi->msl); p->fi->msl = NULL;
-    if (sv && sf && !atomic_load_explicit(&jobs_abort, memory_order_acquire) && meta_cache_on() && vs_spv_h && fs_spv_h) {
+    if (sv && sf && !p->tile_variant && !atomic_load_explicit(&jobs_abort, memory_order_acquire) && meta_cache_on() && vs_spv_h && fs_spv_h) {
         vk_shader_cache_ensure_dirs();
         if (p->meta_key_ok[0])
             mw_meta_store("cache/spirv", p->meta_h1[0], p->meta_h2[0], STAGE_VERTEX, p->vi, vs_spv_h, p->vs_uses_vid, 0);
@@ -3676,14 +3759,14 @@ static Prog *prog_used(Prog *p) {
     return p;
 }
 
-static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool urgent) {
+static Prog *get_program_mode(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool urgent, unsigned variant) {
     if (!(np->stage_mask & 1) || !(np->stage_mask & 2)) return NULL;
     // (the previous draw's program and keys again - most draws: no hashing; the code addresses are part of it, as
     // the program object can be reused for other code)
     static NvnProgram *last_np;
     static uint64_t last_code[2];
     static ShaderKey last_vkey, last_fkey;
-    if (last_prog && np == last_np && last_code[0] == np->stages[0].code_addr && last_code[1] == np->stages[1].code_addr &&
+    if (last_prog && last_prog->tile_variant==variant && np == last_np && last_code[0] == np->stages[0].code_addr && last_code[1] == np->stages[1].code_addr &&
         !memcmp(vkey, &last_vkey, sizeof *vkey) && !memcmp(fkey, &last_fkey, sizeof *fkey)) {
         if (urgent && !atomic_load_explicit(&last_prog->state, memory_order_acquire))
             atomic_store_explicit(&last_prog->urgent, 1, memory_order_relaxed);
@@ -3699,10 +3782,12 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
     if (fkey->no_ds_write) { h ^= 0xE1; h *= 0x100000001B3ull; }  // (keys without it hash as before)
 #endif
     if (fkey->soft_linear) h = hash_words(h, &fkey->soft_linear, 4 * sizeof(uint64_t));
+    if (variant) h=(h ^ (0x4ef4cc37e2507f41ull + variant))*0x100000001B3ull;
     if (!h) h = 1;
     VkObjectEntry *entry = vk_object_slot(&prog_cache, h);
     if (entry->object) {
         Prog *hit_p = entry->object;
+        if (hit_p->tile_variant!=variant) {last_prog=NULL;return NULL;}
         if (urgent && !atomic_load_explicit(&hit_p->state, memory_order_acquire))
             atomic_store_explicit(&hit_p->urgent, 1, memory_order_relaxed);
         return prog_used(last_prog = hit_p);
@@ -3711,6 +3796,7 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
     Prog *p = calloc(1, sizeof *p);
     if (urgent) atomic_store_explicit(&p->urgent, 1, memory_order_relaxed);
     last_prog = prog_used(p);
+    p->tile_variant=variant;
     entry->object = p;
     for (int i = 0; i < 2; i++) {
         p->code[i] = np->stages[i].code_addr;
@@ -3719,7 +3805,7 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
     }
     p->vkey = *vkey;
     p->fkey = *fkey;
-    if (meta_cache_on()) {
+    if (!variant && meta_cache_on()) {
         p->meta_key_ok[0] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0],
                                           STAGE_VERTEX, &p->vkey, current_trans_flags(STAGE_VERTEX),
                                           HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &p->meta_h1[0], &p->meta_h2[0]);
@@ -3731,6 +3817,10 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
     }
     render_dispatch_program(translate_program, p, urgent, true, p->code[1]);
     return p;
+}
+
+static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool urgent) {
+    return get_program_mode(np,vkey,fkey,urgent,0);
 }
 
 // ================================================================== vertex formats / fixed function tables
@@ -4748,6 +4838,59 @@ static uint32_t draw_writes(const Prog *pr) {
         if (st.rt.color[i] && ((pr->fs_out_mask >> (i * 4)) & 0xF) && ((st.channel_mask >> (i * 4)) & 0xF)) w |= 1u << i;
     if (st.rt.depth && ((st.ds[0] && st.ds[1]) || (st.ds[3] && ((st.stencil_mask[0] | st.stencil_mask[1]) & 0xFF)))) w |= 1u << 8;
     return w;
+}
+
+// Only substitute if the snapshot will be invalidated before any possible reuse.
+static bool tile_last_draw(void) {
+    const CmdRec *r=g_cur_rec;
+    if (!r || (r->op!=CMD_DRAW_ARRAYS && r->op!=CMD_DRAW_ELEMENTS)) return false;
+    for (unsigned i=0;i<32;i++) {
+        if (r->size<sizeof *r || r->size>0x100000 || r->size%8) return false;
+        r=(const CmdRec *)((const uint8_t *)r+r->size);
+        if (r->op == CMD_BARRIER || r->op == CMD_DISPATCH || r->op == CMD_CLEAR_COLOR ||
+            r->op == CMD_CLEAR_DEPTH_STENCIL) return true;
+        if (r->op == CMD_SET_RENDER_TARGETS) return r->x[0] != (uint64_t)st.rt.ncolor;
+        if (r->op == CMD_UPDATE_UNIFORM_BUFFER || r->op == CMD_BIND_TEXTURES_DEFERRED ||
+            r->op == CMD_SET_DEPTH_CLAMP || r->op == CMD_SET_COPY_STRIDES) continue;
+        if (r->op < CMD_BIND_PROGRAM || r->op > CMD_SET_RENDER_ENABLE) return false;
+    }
+    return false;
+}
+
+static Prog *tile_decal(Prog *pr, uint32_t writes) {
+    unsigned profile=pr->tile_candidate;
+    if (!profile || g_game_version!=190 || !in_pass || st.rt_dirty || g_debug_frame || g_gpuprof_frame || naliases || writes!=0xb ||
+        !tile_views[0] || !tile_views[1] || !vk_tile_pass(pass_ncolor,pass_color,pass_samples) ||
+        st.rt.ncolor!=6 || pass_w!=640 || pass_h!=360 || pass_depth!=VK_FORMAT_D32_SFLOAT ||
+        (pass_dup_null & writes) || pr->fkey.soft_linear || !st.spool) return NULL;
+    unsigned seen=0;
+    for (int sg=0;sg<2;sg++) {
+        ShaderInfo *si=sg?pr->fi:pr->vi;
+        for(int i=0;i<si->ntex;i++) {
+            ShaderTexture *tx=&si->tex[i];
+            NvnTexEntry *e=shader_texture_entry(sg,tx);
+            if(!is_attachment_entry(e)) continue;
+            unsigned j=i==tile_slot(profile,0)?0:i==tile_slot(profile,1)?1:2;
+            if(!sg || j>1 || tx->type!=TEXTYPE_2D || tx->shadow || tx->is_array || tx->is_image) return NULL;
+            unsigned k=1+2*j;
+            NvnTexture *t=e->tex;
+            TexBackend *b=t->backend;
+            if(t!=st.rt.color[k] || (e->has_view && e->view.setmask) || !b || !b->gpu_owned || b->pending_rgba ||
+               b->format!=pass_color[k] || b->width!=pass_w || b->height!=pass_h || b->levels!=1 || b->layers!=1 ||
+               b->samples!=1 || b->base_type!=VK_IMAGE_VIEW_TYPE_2D) return NULL;
+            uint32_t sid=(shader_texture_handle(sg,tx)>>20)&4095;
+            if(sid>=(uint32_t)st.spool->count) return NULL;
+            NvnSamplerDesc *sd=&((NvnSamplerDesc*)st.spool->entries)[sid];
+            if(sd->mag_filter || sd->min_filter || sd->wrap[0]!=7 || sd->wrap[1]!=7 || sd->compare_mode) return NULL;
+            for(int q=0;q<8;q++) if(snap_tex[q]==t && snap_ok[q]) return NULL;
+            seen|=1u<<j;
+        }
+    }
+    if(seen!=3) return NULL;
+    tile_seen++;
+    if(!tile_last_draw() || AB("tile")==0) return NULL;
+    Prog *p=get_program_mode(st.program,&pr->vkey,&pr->fkey,false,profile);
+    return p && atomic_load_explicit(&p->state,memory_order_acquire)==1 ? p : NULL;
 }
 
 static void resolve_feedback(Prog *pr, uint32_t draw_written) {
@@ -7611,7 +7754,13 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         if (b->set != set) continue;
         w[n] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = b->binding,
                                       .descriptorCount = 1, .descriptorType = b->type};
-        if (b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && b->binding >= 32) {
+        if (b->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+            ii[n]=(VkDescriptorImageInfo){VK_NULL_HANDLE,tile_views[b->binding-96],VK_IMAGE_LAYOUT_GENERAL};
+            w[n].pImageInfo=&ii[n];
+        } else if (p->tile_variant && b->binding==98 && b->type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+            bi[n]=(VkDescriptorBufferInfo){tile_buffer,0,96};
+            w[n].pBufferInfo=&bi[n];
+        } else if (b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && b->binding >= 32) {
             int ti = (int)b->binding - 32;
             float sc[2]; uint32_t wh[2];
             if (ti < si->ntex && pre_ii && ti < 64) { ii[n] = pre_ii[ti]; sc[0] = tex_sc[sg][ti][0]; sc[1] = tex_sc[sg][ti][1]; wh[0] = tex_wh[sg][ti][0]; wh[1] = tex_wh[sg][ti][1]; }
@@ -8524,7 +8673,10 @@ static void draw_(CmdRec *r, bool indexed) {
     // (the attachments this draw writes: once a draw - the targets and masks don't change before it is recorded; three
     // computations of it were ~8% of the render thread on the POCO F7 Ultra)
     const uint32_t draw_w = draw_writes(pr);
-    resolve_feedback(pr, draw_w);
+    Prog *tile=vk_tile_mode?tile_decal(pr,draw_w):NULL;
+    if (tile && vk_tile_mode==2) nfeedback=ninplace=0;
+    else resolve_feedback(pr, draw_w);
+    if (tile) { pr=tile; keep=true; } // never skip an otherwise ready draw waiting for a new tile pipeline
     scene_upscale(pr, r);
     snap_reason = "draw-depthwrite";
     if (st.rt.depth && st.ds[0] && st.ds[1]) {
@@ -8552,6 +8704,13 @@ static void draw_(CmdRec *r, bool indexed) {
     begin_pass();
     ninplace = 0;
     VkCommandBuffer cb = vk_cmd();
+    if (tile) {
+        VkMemoryBarrier mb={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                            .dstAccessMask=VK_ACCESS_INPUT_ATTACHMENT_READ_BIT};
+        vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             VK_DEPENDENCY_BY_REGION_BIT,1,&mb,0,NULL,0,NULL);
+        tile_used++;
+    }
 
     uint32_t mode = (uint32_t)r->x[0];
     VkPrimitiveTopology topo;

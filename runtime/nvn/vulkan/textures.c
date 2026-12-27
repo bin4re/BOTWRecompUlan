@@ -541,6 +541,8 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (depthfmt) usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     else if (format_supports(vf, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (vk_tile_mode && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+        (vf == VK_FORMAT_R8G8B8A8_SRGB || vf == VK_FORMAT_R8G8B8A8_UNORM)) usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
     VkImageCreateFlags flags = 0;
     // Render targets (NVN's COMPRESSIBLE flag) without MUTABLE_FORMAT, but for their sRGB / UNORM twin named in a format
     // list: a Mali driver doesn't compress (AFBC) an image whose views may take any format - each pass's loads and

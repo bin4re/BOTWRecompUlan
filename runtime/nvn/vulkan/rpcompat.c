@@ -64,6 +64,12 @@ static VkRenderPass make_rp(const RpKey *k) {
     }
     VkSubpassDescription sp = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = k->ncolor,
                                .pColorAttachments = cr, .pDepthStencilAttachment = &dr};
+    VkAttachmentReference inputs[2];
+    if (vk_tile_pass(k->ncolor, k->color, k->samples)) {
+        inputs[0] = cr[1]; inputs[1] = cr[3];
+        sp.inputAttachmentCount = 2;
+        sp.pInputAttachments = inputs;
+    }
     // (a barrier inside the pass needs one: the attachments' writes to the fragment work after them, per region)
     const VkPipelineStageFlags fb_stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
                                            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
@@ -73,6 +79,7 @@ static VkRenderPass make_rp(const RpKey *k) {
                                                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                                                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                                .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT};
+    if (sp.inputAttachmentCount) dep.dstAccessMask |= VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
     VkRenderPassCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = n, .pAttachments = a,
                                  .subpassCount = 1, .pSubpasses = &sp, .dependencyCount = 1, .pDependencies = &dep};
     VkRenderPass rp = VK_NULL_HANDLE;
