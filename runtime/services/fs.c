@@ -14,6 +14,13 @@
 #include "../ipc.h"
 #include "../paths.h"
 #include "../romfs_build.h"
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <pthread.h>
+#include "../save_journal.h"
+#define ULAN_JOURNAL 1
+#else
+#define ULAN_JOURNAL 0
+#endif
 
 #define FS_PATH_NOT_FOUND MAKE_RESULT(2, 1)
 #define FS_PATH_EXISTS MAKE_RESULT(2, 2)
@@ -680,8 +687,38 @@ static Service *open_aoc_storage(void) {
 }
 
 // ------------------------------------------------------------------ host-directory filesystem
-typedef struct { char root[1024]; bool save; } HostFs;  // save: a save data's (not the SD card's)
-typedef struct { int fd; char path[1100]; bool save; } HostFile;
+// Linux journal hooks adapted from BOTWRecompAndroid 91ee85d. One transaction per
+// save root, even if it is mounted more than once or a file stays open across commits.
+typedef struct {
+    char root[1024];
+    bool save;
+#if ULAN_JOURNAL
+    SaveJournal *sj;
+#endif
+} HostFs;
+typedef struct {
+    int fd;
+    char path[2048];
+    bool save;
+#if ULAN_JOURNAL
+    SaveJournal *sj;
+    uint32_t jepoch;
+#endif
+} HostFile;
+
+#if ULAN_JOURNAL
+static pthread_mutex_t save_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static bool journal_file(HostFile *f) {
+    if (f->jepoch == sj_epoch(f->sj)) return true;
+    // An open handle may have been renamed. Never journal a different inode.
+    struct stat a, b;
+    if (fstat(f->fd, &a) || lstat(f->path, &b) || a.st_dev != b.st_dev || a.st_ino != b.st_ino ||
+        !sj_before_write(f->sj, f->path)) return false;
+    f->jepoch = sj_epoch(f->sj);
+    return true;
+}
+#endif
 
 // A save being written: the game's changes to a save since its last Commit (0: none). The app in the background holds
 // the game at its next present only once that save is committed (nvn/objects.c nvn_background), so Android killing
@@ -700,8 +737,9 @@ static const char *in_path(IpcReq *req, int i) {
     return "";
 }
 
-static void host_path(HostFs *fs, const char *p, char *out, size_t n) {
-    snprintf(out, n, "%s%s%s", fs->root, p[0] == '/' ? "" : "/", p);
+static bool host_path(HostFs *fs, const char *p, char *out, size_t n) {
+    int len = snprintf(out, n, "%s%s%s", fs->root, p[0] == '/' ? "" : "/", p);
+    return len >= 0 && (size_t)len < n;
 }
 
 static uint32_t errno_result(void) {
@@ -713,6 +751,18 @@ static uint32_t errno_result(void) {
 
 static void file(Service *s, IpcReq *req, IpcResp *resp) {
     HostFile *f = s->state;
+#if ULAN_JOURNAL
+    bool locked = f->sj && req->cmd >= 1 && req->cmd <= 3;
+    if (locked) {
+        pthread_mutex_lock(&save_mutex);
+        if (req->cmd != 2 && !journal_file(f)) {
+            resp->result = MAKE_RESULT(2, 4000);
+            sj_fail(f->sj);
+            pthread_mutex_unlock(&save_mutex);
+            return;
+        }
+    }
+#endif
     switch (req->cmd) {
     case 0: {  // Read(option, offset, size) -> B
         int64_t off = IN(int64_t, 8), size = IN(int64_t, 16);
@@ -735,10 +785,12 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         if (strstr(f->path, "savedata"))
             LOG("[save] write %s off %lld size %lld <- guest %llx\n", f->path, (long long)off, (long long)size, (unsigned long long)a->addr);
         save_dirty(f->save);
-        if (pwrite(f->fd, (void *)(uintptr_t)a->addr, (size_t)size, off) < 0) resp->result = errno_result();
+        ssize_t written = pwrite(f->fd, (void *)(uintptr_t)a->addr, (size_t)size, off);
+        if (written < 0) resp->result = errno_result();
+        else if (written != size) resp->result = MAKE_RESULT(2, 4000);
         break;
     }
-    case 2: fsync(f->fd); break;
+    case 2: if (fsync(f->fd)) resp->result = errno_result(); break;
     case 3: save_dirty(f->save); if (ftruncate(f->fd, IN(int64_t, 0))) resp->result = errno_result(); break;
     case 4: {
         struct stat sb;
@@ -749,6 +801,12 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
     }
     default: LOG("[fs] IFile cmd %u (ok)\n", req->cmd);
     }
+#if ULAN_JOURNAL
+    if (locked) {
+        if (resp->result) sj_fail(f->sj);
+        pthread_mutex_unlock(&save_mutex);
+    }
+#endif
 }
 
 static void directory(Service *s, IpcReq *req, IpcResp *resp) {
@@ -802,14 +860,21 @@ static void directory(Service *s, IpcReq *req, IpcResp *resp) {
 }
 
 static int rm_rf(const char *p, bool keep_root) {
+#if ULAN_JOURNAL
+    struct stat sb;
+    if (lstat(p, &sb)) return -1;
+    if (!S_ISDIR(sb.st_mode)) return unlink(p);
+#endif
     DIR *d = opendir(p);
     if (!d) return unlink(p);
     struct dirent *e;
     while ((e = readdir(d))) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         char c[2048];
-        snprintf(c, sizeof c, "%s/%s", p, e->d_name);
-        rm_rf(c, false);
+        if (snprintf(c, sizeof c, "%s/%s", p, e->d_name) >= (int)sizeof c || rm_rf(c, false)) {
+            closedir(d);
+            return -1;
+        }
     }
     closedir(d);
     return keep_root ? 0 : rmdir(p);
@@ -818,13 +883,43 @@ static int rm_rf(const char *p, bool keep_root) {
 static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
     HostFs *fs = s->state;
     char p[2048], p2[2048];
-    host_path(fs, in_path(req, 0), p, sizeof p);
+    bool moving = req->cmd == 5 || req->cmd == 6;
+    if (!host_path(fs, in_path(req, 0), p, sizeof p) ||
+        (moving && !host_path(fs, in_path(req, 1), p2, sizeof p2))) {
+        resp->result = FS_PATH_NOT_FOUND;
+        return;
+    }
+#if ULAN_JOURNAL
+    bool locked = fs->sj && (req->cmd <= 6 || req->cmd == 10 || req->cmd == 13);
+    if (locked) {
+        pthread_mutex_lock(&save_mutex);
+        bool ok = true;
+        switch (req->cmd) {
+        case 0: case 2: ok = sj_before_create(fs->sj, p); break;
+        case 1: case 3: case 4: case 13: ok = sj_before_remove(fs->sj, p); break;
+        case 5: case 6: ok = sj_before_rename(fs->sj, p, p2); break;
+        case 10: ok = sj_commit(fs->sj); break;
+        }
+        if (!ok) {
+            LOG("[save] journal failed at cmd %u. Retaining last commit for recovery.\n", req->cmd);
+            if (req->cmd != 10) sj_fail(fs->sj);
+            resp->result = MAKE_RESULT(2, 4000);
+            pthread_mutex_unlock(&save_mutex);
+            return;
+        }
+    }
+#endif
     if (req->cmd <= 6 || req->cmd == 13) save_dirty(fs->save);  // (create, delete, rename, clean: the save changes)
     switch (req->cmd) {
     case 0: {  // CreateFile(option, size)
         int fd = open(p, O_CREAT | O_EXCL | O_RDWR, 0644);
         if (fd < 0) { resp->result = errno_result(); break; }
-        if (ftruncate(fd, IN(int64_t, 8))) resp->result = errno_result();
+        if (ftruncate(fd, IN(int64_t, 8))) {
+            resp->result = errno_result();
+#if ULAN_JOURNAL
+            if (fs->sj) sj_fail(fs->sj);
+#endif
+        }
         close(fd);
         break;
     }
@@ -833,7 +928,6 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
     case 3: if (rmdir(p)) resp->result = errno_result(); break;
     case 4: if (rm_rf(p, false)) resp->result = errno_result(); break;
     case 5: case 6:
-        host_path(fs, in_path(req, 1), p2, sizeof p2);
         if (rename(p, p2)) resp->result = errno_result();
         break;
     case 7: {  // GetEntryType
@@ -850,6 +944,9 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         HostFile *f = calloc(1, sizeof *f);
         f->fd = fd;
         f->save = fs->save;
+#if ULAN_JOURNAL
+        f->sj = fs->sj;
+#endif
         strlcpy(f->path, p, sizeof f->path);
         ipc_return_object(resp, service_new("IFile", file, f));
         break;
@@ -866,10 +963,16 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
     }
     case 10: if (fs->save) __atomic_store_n(&save_dirty_ns, 0, __ATOMIC_RELAXED); break;  // Commit
     case 11: case 12: OUT(int64_t, 0) = 0x40000000; resp_size(resp, 8); break;
-    case 13: rm_rf(p, true); break;
+    case 13: if (rm_rf(p, true)) resp->result = errno_result(); break;
     case 14: memset(resp->data, 0, 0x20); resp_size(resp, 0x20); break;
     default: LOG("[fs] IFileSystem cmd %u (ok)\n", req->cmd);
     }
+#if ULAN_JOURNAL
+    if (locked) {
+        if (resp->result && resp->result != FS_PATH_NOT_FOUND && (req->cmd == 4 || req->cmd == 13)) sj_fail(fs->sj);
+        pthread_mutex_unlock(&save_mutex);
+    }
+#endif
     // (failures logged: newer SDKs abort on a result they don't expect - v1.6.0's SDK 7.3.2 in its save thread)
     if (resp->result) LOG("[fs] IFileSystem cmd %u %s: result %#x\n", req->cmd, p, resp->result);
 }
@@ -947,8 +1050,19 @@ static void own_save(const char *root) {
 static Service *open_host_fs(const char *sub) {
     HostFs *fs = calloc(1, sizeof *fs);
     if (getenv("LARECOMP_SAVE_DIR")) g_save_dir = getenv("LARECOMP_SAVE_DIR");  // test runs use a scratch copy
-    snprintf(fs->root, sizeof fs->root, "%s/%s", g_save_dir, sub);
+    if (snprintf(fs->root, sizeof fs->root, "%s/%s", g_save_dir, sub) >= (int)sizeof fs->root)
+        FATAL("Save directory path too long\n");
     fs->save = strcmp(sub, "sdcard") != 0;
+#if ULAN_JOURNAL
+    if (fs->save) {
+        pthread_mutex_lock(&save_mutex);
+        fs->sj = sj_open(fs->root);
+        if (!fs->sj || sj_recover(fs->sj) < 0) {
+            pthread_mutex_unlock(&save_mutex);
+            FATAL("Cannot recover %s. Keep both the save and its .journal directory. Check disk space and permissions before retrying.\n", fs->root);
+        }
+    }
+#endif
     {   // LARECOMP_SAVE_SEED=<save folder>: a save that doesn't exist yet starts as a copy of that one's (another game
         // version's data root starting from the player's saves - android/run_v160.sh)
         const char *seed = getenv("LARECOMP_SAVE_SEED");
@@ -987,6 +1101,9 @@ static Service *open_host_fs(const char *sub) {
         if (*q == '/') { *q = 0; mkdir(cmd, 0755); *q = '/'; }
     mkdir(cmd, 0755);
     own_save(fs->root);
+#if ULAN_JOURNAL
+    if (fs->save) pthread_mutex_unlock(&save_mutex);
+#endif
     LOG("[fs] mounted host directory %s\n", fs->root);
     return service_new("IFileSystem", filesystem, fs);
 }

@@ -20,6 +20,9 @@
 #include "dyn_vi.h"
 #include "timing_trace.h"
 #include "device_compat.h"
+#if RT_ULAN_DESKTOP
+#include "ulan_pipeline_cache.h"
+#endif
 #include "../output_scale.h"
 #include "../renderer.h"
 
@@ -1007,6 +1010,9 @@ static void create_device(void) {
         return;
     }
     // pipeline cache: cache/vk_pipelines.bin (written by vk_pipeline_cache_save)
+#if RT_ULAN_DESKTOP
+    VK_CHECK(ulan_pcache_create(g_vk.dev, &g_vk.pcache, &g_vk.props));
+#else
     size_t sz = 0;
     void *data = NULL;
     FILE *fp = fopen("cache/vk_pipelines.bin", "rb");
@@ -1041,9 +1047,13 @@ static void create_device(void) {
         VK_CHECK(vkCreatePipelineCache(g_vk.dev, &pc, NULL, &g_vk.pcache));
     }
     free(data);
+#endif
 }
 
 void vk_pipeline_cache_save(void) {
+#if RT_ULAN_DESKTOP
+    ulan_pcache_save(g_vk.dev, g_vk.pcache, &g_vk.props);
+#else
     if (!g_vk.pcache) return;
     size_t sz = 0;
     if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS || !sz) return;
@@ -1068,6 +1078,7 @@ void vk_pipeline_cache_save(void) {
         }
     }
     free(data);
+#endif
 }
 
 // ================================================================== swapchain

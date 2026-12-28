@@ -24,7 +24,7 @@
 VkG g_vk = {.sync2 = true, .dyn_render = true, .eds = true, .eds2 = true};
 Settings g_settings;
 bool g_benchmark = false, g_widescreen = false;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ULAN_RENDER_TEST)
 _Atomic uint64_t g_bench_perf[BP_COUNT];
 #endif
 int g_present_interval = 1, g_debug_ab_pause = 0, g_pass_layer = 0;
@@ -41,7 +41,11 @@ static uint8_t mock_dirty[4096];
 
 void rt_fatal_trace(void) { abort(); }
 void rt_fatal_message(const char *fmt, ...) { (void)fmt; abort(); }
-void vk_device_fault_report(void) {}
+void vk_device_fault_report(void) {
+#ifdef ULAN_RENDER_TEST
+    fprintf(stderr, "mock fault report\n");
+#endif
+}
 WdMark vk_wd_enter(uint32_t stage, uint64_t arg) { (void)stage, (void)arg; return (WdMark){0}; }
 void vk_wd_leave(WdMark m) { (void)m; }
 bool vk_driver_is_qualcomm(void) { return false; }
@@ -500,6 +504,7 @@ static void reset_pass(NvnTexture *c0, NvnTexture *c1, uint32_t chmask, const Cm
 static int failures;
 static void check(const char *name, bool ok) { printf("%s %s\n", ok ? "ok  " : "FAIL", name); failures += !ok; }
 
+#ifndef ULAN_RENDER_TEST
 typedef struct {
     uint8_t buf[64];
     _Atomic bool stop;
@@ -515,6 +520,7 @@ static void *seqlock_writer_fn(void *arg) {
     atomic_store_explicit(&ctx->stop, true, memory_order_release);
     return NULL;
 }
+#endif
 
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -597,6 +603,31 @@ int main(void) {
     if (sn0) memcpy(&s_texel, sn0->px + ((size_t)40 * sn0->w + 10) * sn0->bpb, 2);
     check("open-pass resolve_feedback ends P0 before s->main copy and snapshots V2", stat_in_main == 1 && stat_sc_bar == 2 && s_texel == 0x2222);
 
+    // Sample an attachment without writing it in the draw immediately after a clear.
+    CmdRec *clear_end = (CmdRec *)(cbuf + clr->size);
+    clear_end->op = CMD_END;
+    const int clear_widths[] = {64, 32, 0};
+    for (int i = 0; i < 3; i++) {
+        reset_pass(&tr, NULL, 0xF, NULL);
+        st.tpool = &dpool;
+        st.tex[1][0] = 0x100001ull;
+        st.scissor[0][2] = clear_widths[i];
+        exec_list((uintptr_t)clr, 0);
+        uint64_t before = stat_feedback_copies;
+        resolve_feedback(&pr, 0);
+        bool copied = nfeedback == 1 && !in_pass && stat_feedback_copies == before + 1;
+        if (i == 0)
+            check("loadOp clear followed by read-only sampling takes feedback path",
+                  last_lop[0] == VK_ATTACHMENT_LOAD_OP_CLEAR && copied);
+        else if (i == 1)
+            check("scissored explicit clear followed by read-only sampling takes feedback path",
+                  last_lop[0] == VK_ATTACHMENT_LOAD_OP_LOAD && copied);
+        else
+            check("empty clear leaves read-only sampling in pass", in_pass && !nfeedback && stat_feedback_copies == before);
+        renderer_flush();
+    }
+
+#ifndef ULAN_RENDER_TEST  // Remaining cases use Android-specific backend paths.
     backend_texture_destroyed(&tr); tr = make_tex(0x2a, 64, 64, 0x40, 0x1111); vk_tex(&tr, false); renderer_flush();
     mock_turnip = true; g_inplace_copy = -1; stat_inplace_breaks = 0; write_texel(&tr, 10, 40, 0x4444);
     reset_pass(&tr, NULL, 0xF, NULL); st.tpool = &dpool; st.tex[1][0] = 0x100001ull;
@@ -1108,6 +1139,7 @@ int main(void) {
     check("cbwin integration: base reuse, in/out updates, b2b/seqlock, retire, mt stress, #453, short-circuit, non-Mali off, zero non-cbwin churn, and reset", ok_cb_all);
     }
 
+#endif
     check("Vulkan mock synchronization validator recorded 0 hazards", !mock_hazards);
     printf("test_rt_load_upload: %s (%d failure(s))\n", failures ? "FAILED" : "all passed", failures);
     return failures != 0;

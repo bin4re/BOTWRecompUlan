@@ -1,0 +1,41 @@
+// Reuse the byte-backed Android mocks with Vulkan SDK function pointers on Linux.
+#include <sys/resource.h>
+#define main render_tests
+#include "test_rt_load_upload.c"
+#undef main
+
+static VkResult result;
+static VkResult VKAPI_CALL counter_error(VkDevice d, VkSemaphore sem, uint64_t *v) {
+    *v = UINT64_MAX;
+    return VK_ERROR_DEVICE_LOST;
+}
+
+static VkResult VKAPI_CALL wait_mock(VkDevice d, const VkSemaphoreWaitInfo *info, uint64_t timeout) {
+    assert(timeout == 10000000000ull && *info->pValues == 8);
+    return result;
+}
+
+int main(int argc, char **argv) {
+    seq_thread = 0;
+    if (argc == 1) return render_tests();
+    struct rlimit zero = {0, 0};
+    assert(!setrlimit(RLIMIT_CORE, &zero));
+    result = atoi(argv[1]);
+    g_vk.props.vendorID = strtoul(argv[2], NULL, 0);
+    vkWaitSemaphores = wait_mock;
+    submit_seq = 6;
+    for (int i = 0; i < DL_CAP; ++i) dl_note("old");
+    if (getenv("LARECOMP_VK_DEVLOST_TRACE")) assert(dl_on == atoi(getenv("LARECOMP_VK_DEVLOST_TRACE")));
+    submit_seq = 7;
+    for (int i = 0; i < 405; ++i) dl_note("event %d", i);
+    assert(vk_completed_seq() == 7 && atomic_load(&done_cached) == 7);
+    submit_seq = 8;
+    vkGetSemaphoreCounterValue = counter_error;
+    assert(vk_completed_seq() == 7 && atomic_load(&done_cached) == 7);
+    atomic_store(&seq_thread_error, VK_ERROR_OUT_OF_HOST_MEMORY);
+    assert(seq_wait_done(8) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    atomic_store(&seq_thread_error, VK_SUCCESS);
+    vk_wait_seq(8);
+    assert(result == VK_SUCCESS && atomic_load(&done_cached) == 8);
+    return 0;
+}

@@ -1,12 +1,37 @@
-"""Fault-inject the production pipeline-cache save function; compile for Android.
-Usage: python tools/test_pipeline_cache_save.py <NDK llvm bin directory>
+"""Fault-inject production pipeline-cache persistence in an isolated Linux directory.
+Linux: python3 tools/test_pipeline_cache_save.py [--vulkan]
+Android: python tools/test_pipeline_cache_save.py <NDK llvm bin directory>
 Run android/out/test_pipeline_cache_save through adb (no game files required).
 """
 from pathlib import Path
+import os
+import shlex
 import subprocess
 import sys
+import tempfile
 
 root = Path(__file__).resolve().parents[1]
+if sys.argv[1:] in ([], ['--vulkan']):
+    if not sys.platform.startswith('linux'):
+        sys.exit(__doc__)
+    with tempfile.TemporaryDirectory(prefix='ulan-pcache-') as name:
+        cwd = Path(name)
+        cc = shlex.split(os.environ.get('CC', 'cc'))
+        flags = ['-std=gnu11', '-O2', '-pthread', '-Wall', '-Wextra', '-Werror', '-UNDEBUG',
+                 '-I', root / 'runtime/nvn/vulkan', root / 'tools/test_pipeline_cache_linux.c']
+        subprocess.run([*cc, *flags, '-o', 'mock'], cwd=cwd, check=True)
+        subprocess.run([cwd / 'mock'], cwd=cwd, check=True, timeout=30)
+        if '--vulkan' in sys.argv:
+            icd = Path(os.environ.get('VK_DRIVER_FILES', ''))
+            if not icd.is_absolute() or not icd.is_file():
+                sys.exit('Set VK_DRIVER_FILES to the absolute path of a single normal Vulkan ICD')
+            env = dict(os.environ, XDG_CACHE_HOME=str(cwd / 'xdg'), MESA_SHADER_CACHE_DISABLE='true')
+            env.pop('MESA_SHADER_CACHE_DIR', None)
+            subprocess.run([*cc, *flags, '-DTEST_VULKAN', '-lvulkan', '-o', 'probe'], cwd=cwd, check=True)
+            (cwd / 'probe-data').mkdir()
+            subprocess.run([cwd / 'probe'], cwd=cwd / 'probe-data', env=env, check=True, timeout=30)
+    sys.exit(0)
+
 source = (root / 'runtime/nvn/vulkan/device.c').read_text()
 start = source.index('void vk_pipeline_cache_save(void)')
 function = source[start:source.index('// ================================================================== swapchain', start)]

@@ -163,7 +163,7 @@ static uint64_t last_submit_ns;  // (begin_pass: LARECOMP_VK_CHUNK_US)
 #endif
 static pthread_mutex_t seq_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool in_pass;
-static uint32_t pass_written;  // (the attachments this pass's draws wrote so far: draw_writes)
+static uint32_t pass_written;  // Attachments written by clears or draws in this pass (depth and stencil share bit 8).
 static uint32_t pass_dup_null;  // (color slots left unbound: their image is bound in another slot - begin_pass)
 static const void *g_cur_rec;   // (exec_list: the record being run)
 static struct { const void *rec; uint32_t aspects; } lclear[16];  // (clears the pass's load operations did: begin_pass)
@@ -194,7 +194,8 @@ static void done_note(uint64_t v) {
 // before.
 #define SEQ_FENCES 64
 static int seq_thread = -1;
-static bool seq_thread_broken, seq_fences_on;
+static _Atomic VkResult seq_thread_error;
+static bool seq_fences_on;
 static VkFence seq_fence[SEQ_FENCES];
 static pthread_mutex_t sw_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t sw_cv = PTHREAD_COND_INITIALIZER;
@@ -222,7 +223,7 @@ static void *seq_waiter(void *arg) {
             pthread_mutex_unlock(&sw_m);
         } else if (r != VK_TIMEOUT) {  // (device lost: the callers' own waits report it)
             pthread_mutex_lock(&sw_m);
-            seq_thread_broken = true;
+            atomic_store(&seq_thread_error, r);
             pthread_cond_broadcast(&done_cv);
             pthread_mutex_unlock(&sw_m);
             return NULL;
@@ -249,7 +250,7 @@ static bool seq_thread_on(void) {
                                                            : "a thread of its own waits on the timeline");
         }
     }
-    return seq_thread && !seq_thread_broken;
+    return seq_thread && atomic_load(&seq_thread_error) == VK_SUCCESS;
 }
 static void seq_submitted(uint64_t s) {
     if (!seq_thread_on()) return;
@@ -258,8 +259,8 @@ static void seq_submitted(uint64_t s) {
     pthread_cond_signal(&sw_cv);
     pthread_mutex_unlock(&sw_m);
 }
-// The waiter thread has seen submission seq finish (false: it broke - device lost - or 10 s went by)
-static bool seq_wait_done(uint64_t seq) {
+// Preserve the driver's actual failure when the waiter exits.
+static VkResult seq_wait_done(uint64_t seq) {
 #ifdef __ANDROID__
     WdMark wm = vk_wd_enter(WD_R_SEQ_WAIT, seq);  // (freeze watchdog)
 #endif
@@ -268,18 +269,25 @@ static bool seq_wait_done(uint64_t seq) {
     until.tv_sec += 10;
     pthread_mutex_lock(&sw_m);
     int r = 0;
-    while (atomic_load(&done_cached) < seq && !seq_thread_broken && r != ETIMEDOUT) r = pthread_cond_timedwait(&done_cv, &sw_m, &until);
-    bool ok = atomic_load(&done_cached) >= seq;
+    while (atomic_load(&done_cached) < seq && !atomic_load(&seq_thread_error) && !r)
+        r = pthread_cond_timedwait(&done_cv, &sw_m, &until);
+    VkResult result = atomic_load(&seq_thread_error);
+    if (atomic_load(&done_cached) >= seq) result = VK_SUCCESS;
+    else if (!result) result = r == ETIMEDOUT ? VK_TIMEOUT : VK_ERROR_UNKNOWN;
     pthread_mutex_unlock(&sw_m);
 #ifdef __ANDROID__
     vk_wd_leave(wm);
 #endif
-    return ok;
+    return result;
 }
+static void wait_failed(uint64_t seq, VkResult r);
 // The fence for submission seq, unsignalled: its slot's last user (seq - SEQ_FENCES) finished first
 static VkFence seq_fence_for(uint64_t seq) {
     if (!seq_thread_on() || !seq_fences_on) return VK_NULL_HANDLE;
-    if (seq > SEQ_FENCES && !seq_wait_done(seq - SEQ_FENCES)) return VK_NULL_HANDLE;
+    if (seq > SEQ_FENCES) {
+        VkResult r = seq_wait_done(seq - SEQ_FENCES);
+        if (r != VK_SUCCESS) wait_failed(seq - SEQ_FENCES, r);
+    }
     VkFence f = seq_fence[seq % SEQ_FENCES];
     vkResetFences(g_vk.dev, 1, &f);
     return f;
@@ -301,9 +309,12 @@ uint64_t vk_completed_seq(void) {
         if (at && now - at < (uint64_t)every) return atomic_load_explicit(&done_cached, memory_order_acquire);
     }
     uint64_t v = 0;
-    vkGetSemaphoreCounterValue(g_vk.dev, g_vk.timeline, &v);
+    // On failure the output is undefined. Retain only confirmed progress, even
+    // when the timed query cache is disabled (the Linux default).
+    VkResult r = vkGetSemaphoreCounterValue(g_vk.dev, g_vk.timeline, &v);
+    if (r != VK_SUCCESS) return atomic_load_explicit(&done_cached, memory_order_acquire);
+    done_note(v);
     if (every) {
-        done_note(v);
         atomic_store_explicit(&done_asked, now, memory_order_relaxed);
         uint64_t c = atomic_load_explicit(&done_cached, memory_order_acquire);
         if (v < c) v = c;
@@ -349,8 +360,7 @@ void vk_wait_seq(uint64_t seq) {
     uint64_t t0 = SDL_GetTicksNS();
     bool already_done = seq_thread_on() && atomic_load(&done_cached) >= seq;
     VkResult r = already_done ? VK_SUCCESS  // (finished already: no driver call)
-                 : seq_thread_on() && seq_fences_on ? (seq_wait_done(seq) ? VK_SUCCESS  // (the waiter thread's word)
-                                                       : seq_thread_broken ? VK_ERROR_DEVICE_LOST : VK_TIMEOUT)
+                 : seq_thread_on() && seq_fences_on ? seq_wait_done(seq)
                  : vkWaitSemaphores(g_vk.dev, &wi, 10ull * 1000000000ull);
 #ifdef __ANDROID__
     vk_wd_leave(wd_mark);
@@ -363,16 +373,30 @@ void vk_wait_seq(uint64_t seq) {
 #ifdef __ANDROID__
     if (vk_timing_trace_on()) vk_timing_trace_wait(VK_TIMING_TIMELINE, SDL_GetTicksNS() - t0);
 #endif
-    if (r == VK_TIMEOUT) LOG("[vk] GPU did not finish submission %llu within 10 s (device lost?)\n", (unsigned long long)seq);
-    else if (r == VK_SUCCESS) done_note(seq), cq_resolve_done(seq);  // (the game reads its timing counters after waiting)
+    if (r == VK_SUCCESS) {
+        done_note(seq);
+        cq_resolve_done(seq);
 #ifdef __ANDROID__
-    if (r == VK_SUCCESS) gcopy_retire(seq);
+        gcopy_retire(seq);
 #endif
-    else {
-        extern void vk_devlost_dump(void);
-        vk_devlost_dump();
+        return;
+    }
+    wait_failed(seq, r);
+}
+
+// A caller may immediately reuse the slot. Never return on a failed wait.
+static void wait_failed(uint64_t seq, VkResult r) {
+    extern void vk_devlost_dump(void);
+    vk_devlost_dump();
+    if (r == VK_TIMEOUT) {
+        FATAL("GPU wait timed out after 10 s: target=%llu submitted=%llu completed>=%llu\n",
+              (unsigned long long)seq, (unsigned long long)__atomic_load_n(&submit_seq, __ATOMIC_RELAXED),
+              (unsigned long long)atomic_load(&done_cached));
+    } else if (r == VK_ERROR_DEVICE_LOST) {
         vk_device_fault_report();
-        FATAL("vkWaitSemaphores: %d (device lost)\n", r);
+        FATAL("GPU wait for %llu: device lost (%d)\n", (unsigned long long)seq, r);
+    } else {
+        FATAL("GPU wait for %llu failed: VkResult=%d\n", (unsigned long long)seq, r);
     }
 }
 
@@ -385,7 +409,7 @@ void vk_wd_gpu_info(uint64_t *submitted, uint64_t *done, uint64_t *submit_age_ns
     *done = atomic_load_explicit(&done_cached, memory_order_relaxed);
     uint64_t t = __atomic_load_n(&last_submit_ns, __ATOMIC_RELAXED), now = SDL_GetTicksNS();
     *submit_age_ns = t && now > t ? now - t : 0;
-    *waiter = seq_thread > 0 && !seq_thread_broken;
+    *waiter = seq_thread > 0 && !atomic_load(&seq_thread_error);
 }
 // What the driver says the timeline is at - asked from the watchdog's own helper thread only (it may not return);
 // not with the waiter thread on fences: that signals no timeline, and on Turnip the read waits in the kernel.
@@ -1031,24 +1055,47 @@ static int gp_n;
 #endif
 static char gp_label[GP_MAX][112];
 static uint32_t gp_draws[GP_MAX];
-// LARECOMP_VK_DEVLOST_TRACE=1: the last 64 GPU operations, dumped on device loss (with LARECOMP_SYNC_SUBMIT=1 the
-// dump ends with the command list that faulted).
-static char dl_ring[64][128];
-static unsigned dl_n;
-static int dl_on = -1;
+// A failed wait can be reported by a thread other than the command recorder.
+enum { DL_CAP = 4096, DL_LIMIT = 400 };
+static struct { uint64_t seq; char text[128]; } dl_ring[DL_CAP];
+static uint64_t dl_n;
+static pthread_mutex_t dl_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t dl_once = PTHREAD_ONCE_INIT;
+static int dl_on;  // 2 also forces synchronous pass and copy submission.
+static void dl_init(void) {
+    const char *e = getenv("LARECOMP_VK_DEVLOST_TRACE");
+    dl_on = e ? atoi(e) : g_vk.props.vendorID == 0x13b5 || g_vk.props.vendorID == 0x1010;
+}
 static void dl_note(const char *fmt, ...) {
-    if (dl_on < 0) dl_on = getenv("LARECOMP_VK_DEVLOST_TRACE") ? atoi(getenv("LARECOMP_VK_DEVLOST_TRACE")) : 0;
+    pthread_once(&dl_once, dl_init);
     if (!dl_on) return;
+    pthread_mutex_lock(&dl_lock);
+    unsigned slot = dl_n++ % DL_CAP;
+    dl_ring[slot].seq = vk_pending_seq();
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(dl_ring[dl_n++ & 63], sizeof dl_ring[0], fmt, ap);
+    vsnprintf(dl_ring[slot].text, sizeof dl_ring[slot].text, fmt, ap);
     va_end(ap);
+    pthread_mutex_unlock(&dl_lock);
 }
 void vk_dl_note_upload(void *img, uint32_t w, uint32_t h, uint32_t lv) { dl_note("  upload %p %ux%u lv%u", img, w, h, lv); }
 void vk_devlost_dump(void) {
+    pthread_once(&dl_once, dl_init);
     if (!dl_on) return;
-    LOG("[vk] last GPU operations before the device loss (oldest first):\n");
-    for (unsigned i = dl_n > 64 ? dl_n - 64 : 0; i < dl_n; i++) LOG("[vk]   %s\n", dl_ring[i & 63]);
+    pthread_mutex_lock(&dl_lock);
+    // The cached value is a lower bound. Include commands still being recorded.
+    uint64_t done = atomic_load(&done_cached);
+    uint64_t first = dl_n > DL_CAP ? dl_n - DL_CAP : 0;
+    while (first < dl_n && dl_ring[first % DL_CAP].seq <= done) first++;
+    uint64_t end = dl_n - first > DL_LIMIT ? first + DL_LIMIT : dl_n;
+    LOG("[vk] GPU operations: completed>=%llu, submitted=%llu, overwritten=%llu, omitted=%llu\n",
+        (unsigned long long)done, (unsigned long long)__atomic_load_n(&submit_seq, __ATOMIC_RELAXED),
+        (unsigned long long)(dl_n > DL_CAP ? dl_n - DL_CAP : 0), (unsigned long long)(dl_n - end));
+    for (uint64_t i = first; i < end; i++) {
+        unsigned slot = i % DL_CAP;
+        LOG("[vk] seq=%llu %s\n", (unsigned long long)dl_ring[slot].seq, dl_ring[slot].text);
+    }
+    pthread_mutex_unlock(&dl_lock);
 }
 static void gp_mark(VkCommandBuffer cb, const char *fmt, ...) {
     if (!g_gpuprof_frame || gp_n >= GP_MAX - 1) return;
@@ -1168,7 +1215,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
         PROF_ADD(prof_submit);
     }
     pthread_mutex_lock(&seq_lock);
-    submit_seq++;
+    __atomic_add_fetch(&submit_seq, 1, __ATOMIC_RELAXED);
     seq_submitted(submit_seq);
 #ifdef __ANDROID__
     last_submit_ns = SDL_GetTicksNS();
@@ -2837,6 +2884,7 @@ static void begin_pass(void) {
     // at each clear). From TOTKRecompAndroid (GPU 18.4 -> 18.1 ms there). LARECOMP_NO_CLEAR_LOAD=1: off;
     // LARECOMP_AB=<n>:clrload, side 0: as before.
     nlclear = 0;
+    uint32_t cleared_at_load = 0;
     {
         static int off = -1;
         if (off < 0) off = getenv("LARECOMP_NO_CLEAR_LOAD") != NULL;
@@ -2870,6 +2918,8 @@ static void begin_pass(void) {
                 lclear[nlclear].rec = q, lclear[nlclear].aspects = asp, nlclear++;
                 q = (const CmdRec *)((const uint8_t *)q + q->size);
             }
+            // The clear scanner distinguishes depth and stencil; feedback tracks their shared image.
+            cleared_at_load = (done & 0xffu) | ((done >> 8) ? 1u << 8 : 0);
         }
     }
     if (unowned_wb) {
@@ -2928,7 +2978,7 @@ static void begin_pass(void) {
     }
     ss_forget();  // (whatever ran between the passes may have set its own state)
     in_pass = true;
-    pass_written = 0;
+    pass_written = cleared_at_load;
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
     stat_passes++;
 }
@@ -3180,6 +3230,8 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
     VkRect2D rect = scissor_rect();
     if (!rect.extent.width || !rect.extent.height) return;
     if (index >= 0 && (index >= (int)pass_ncolor || pass_color[index] == VK_FORMAT_UNDEFINED)) return;
+    uint32_t written = index >= 0 && (mask & 0xF) ? 1u << index : 0;
+    if ((depth && pass_depth) || (stencil && pass_stencil && (smask & 0xFF))) written |= 1u << 8;
     bool simple = (index < 0 || (mask & 0xF) == 0xF) && (!stencil || (smask & 0xFF) == 0xFF);
     if (simple) {
         VkClearAttachment a[2];
@@ -3192,7 +3244,10 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
         VkImageAspectFlags dsa = (depth && pass_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (stencil && pass_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
         if (dsa) a[n++] = (VkClearAttachment){.aspectMask = dsa, .clearValue.depthStencil = {dval, sval}};
         VkClearRect cr = {rect, 0, 1};
-        if (n) vkCmdClearAttachments(cb, n, a, 1, &cr);
+        if (n) {
+            vkCmdClearAttachments(cb, n, a, 1, &cr);
+            pass_written |= written;
+        }
         return;
     }
     VkPipeline p = clear_pipeline(index, kind, mask, depth, stencil);
@@ -3219,6 +3274,7 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
     vkCmdPushConstants(cb, pc_layout(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc);
     ss.known &= ~SS_SETS;  // (another layout: the draws' sets are bound again)
     vkCmdDraw(cb, 3, 1, 0, 0);
+    pass_written |= written;
 }
 
 // ================================================================== programs

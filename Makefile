@@ -161,8 +161,12 @@ test-ulan:
 	python3 -B -m unittest discover -s tests/ulan -v
 	python3 -B tests/ulan/native/run.py --cpu-only --sanitize
 	python3 -B tools/ulan/ulan.py panvk selftest
+	sh tools/test_save_journal.sh
+	python3 -B tools/test_pipeline_cache_save.py
 
 test-ulan-vulkan:
+	python3 -B tests/ulan/native/render.py
+	python3 -B tools/test_pipeline_cache_save.py --vulkan
 	python3 -B tests/ulan/native/run.py --validate --sanitize
 
 # linked to a temp file, then renamed over: a copy of the game still running keeps its (old) file - relinking in

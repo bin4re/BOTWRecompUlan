@@ -2,7 +2,11 @@
 #pragma once
 #include <vulkan/vulkan_core.h>
 
+#if defined(__linux__) && !defined(__ANDROID__)
+#define VK_BACKEND_PIPELINE_CACHE_MAX (192u * 1024u * 1024u)
+#else
 #define VK_BACKEND_PIPELINE_CACHE_MAX (64u * 1024u * 1024u)
+#endif
 static inline uint32_t vk_backend_read_le32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
