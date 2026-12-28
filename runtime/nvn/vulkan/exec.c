@@ -89,10 +89,13 @@ static int prof = -1;
 static uint64_t prof_dsw, prof_cbuf, prof_set_hits, prof_set_miss;  // (sets: driver writes, cbuf copies, set cache)
 static uint64_t prof_exec, prof_draw, prof_sets, prof_vtx, prof_submit, prof_pre, prof_key, prof_dyn, prof_tex, prof_up, prof_gpu;
 static VkQueryPool prof_qp;
+static bool trace_ticks;
 static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) never reset: hitch log
 // Linux Mali: byte-checked fragment hashes, submission-local range cache, early queue work.
 enum { U3_SHADER = 1, U3_UPLOAD = 2, U3_EARLY = 4 };
-static unsigned ulan3, early_us;
+static unsigned ulan3, early_us, first_us;
+static bool ulan_direct_cs;
+static uint64_t direct_dispatches, direct_writes;
 static uint64_t early_start, early_draws, early_frame, early_count;
 static uint64_t hash_hits, hash_misses, prefix_bytes, guest_hits, update_checks, update_calls, early_total;
 #ifdef __ANDROID__
@@ -594,7 +597,11 @@ void vk_pace_frame(void) {
         extern void benchmark_vfr(void);
         benchmark_vfr();
         double work = (p > wt ? p - wt : 0) / 1e6;
-        if (!first) benchmark_frame(p / 1e6, work, work, -1, -1);
+        if (!first) {
+            // Same order as bench_trace_frame. Read queries later, on slot reuse.
+            if (trace_ticks) LOG("[gpu-frame] %llu %llu\n", (unsigned long long)submit_seq, (unsigned long long)p);
+            benchmark_frame(p / 1e6, work, work, -1, -1);
+        }
     }
 #else
     if (g_benchmark && !first && p > 100000000ull) benchmark_frame(p / 1e6, (p > wt ? p - wt : 0) / 1e6, (p > wt ? p - wt : 0) / 1e6, -1, -1);  // (its window keeps these too)
@@ -932,8 +939,11 @@ static Sub *sub(void) {
         cq_resolve_done(s->seq);
         if (s->ts) {  // (profiling) GPU time of that submission
             uint64_t t[2];
-            if (vkGetQueryPoolResults(g_vk.dev, prof_qp, (uint32_t)cur_sub * 2, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && t[1] > t[0])
-                prof_gpu += (uint64_t)((double)(t[1] - t[0]) * g_vk.props.limits.timestampPeriod);
+            if (vkGetQueryPoolResults(g_vk.dev, prof_qp, (uint32_t)cur_sub * 2, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                if (trace_ticks) LOG("[gpu-ticks] %llu %llu %llu\n", (unsigned long long)s->seq,
+                                     (unsigned long long)t[0], (unsigned long long)t[1]);
+                if (prof && t[1] > t[0]) prof_gpu += (uint64_t)((double)(t[1] - t[0]) * g_vk.props.limits.timestampPeriod);
+            }
             s->ts = false;
         }
         for (int i = 0; i < s->npools; i++) vkResetDescriptorPool(g_vk.dev, s->pools[i], 0);
@@ -1012,9 +1022,10 @@ VkCommandBuffer vk_cmd(void) {
 #endif
         }
         gp_mark(s->main, "(submission start; includes GPU idle before it)");
-        if (prof && prof_qp) {
+        if ((prof || trace_ticks) && prof_qp) {
             vkCmdResetQueryPool(s->main, prof_qp, (uint32_t)cur_sub * 2, 2);
-            vkCmdWriteTimestamp2(s->main, VK_PIPELINE_STAGE_2_NONE, prof_qp, (uint32_t)cur_sub * 2);
+            vkCmdWriteTimestamp2(s->main, trace_ticks ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_2_NONE,
+                                 prof_qp, (uint32_t)cur_sub * 2);
             s->ts = true;
         }
     }
@@ -1119,11 +1130,14 @@ void vk_gpuprof_report(void) {
     renderer_flush();
     static uint64_t t[GP_MAX];
     if (vkGetQueryPoolResults(g_vk.dev, gp_qp, 0, (uint32_t)gp_n, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
-        double per = g_vk.props.limits.timestampPeriod / 1e6, total = (t[gp_n - 1] - t[0]) * per;
-        LOG("[gpuprof] %d marks, %.2f ms first to last (rows: the work after each mark, until the next)\n", gp_n, total);
+        double per = g_vk.props.limits.timestampPeriod / 1e6;
+        const char *unit = per > 0 ? "ms" : "ticks";
+        if (!(per > 0)) per = 1;
+        double total = (t[gp_n - 1] - t[0]) * per;
+        LOG("[gpuprof] %d marks, %.2f %s first to last (rows: the work after each mark, until the next)\n", gp_n, total, unit);
         for (int i = 0; i + 1 < gp_n; i++) {
-            double ms = (t[i + 1] - t[i]) * per;
-            LOG("[gpuprof] %6.3f ms %5.1f%%  %s%s", ms, 100 * ms / (total > 0 ? total : 1), gp_label[i], gp_draws[i] ? "" : "\n");
+            double elapsed = (t[i + 1] - t[i]) * per;
+            LOG("[gpuprof] %6.3f %s %5.1f%%  %s%s", elapsed, unit, 100 * elapsed / (total > 0 ? total : 1), gp_label[i], gp_draws[i] ? "" : "\n");
             if (gp_draws[i]) LOG(", %u draws\n", gp_draws[i]);
         }
         LOG("[gpuprof] (last mark: %s)\n", gp_label[gp_n - 1]);
@@ -2029,6 +2043,9 @@ const char *renderer_stats(void) {
         stat_paired = stat_reused = stat_allocated = 0;
     }
     if (getenv("LARECOMP_LOG_CBUF_BYTES")) {
+        if (ulan_direct_cs) LOG("[direct-cs] dispatches %llu storing %llu\n",
+                                (unsigned long long)direct_dispatches, (unsigned long long)direct_writes);
+        direct_dispatches = direct_writes = 0;
         LOG("[r3] hashHits %llu misses %llu guestHits %llu prefixBytes %llu invalidations %llu checks %llu early %llu\n",
             (unsigned long long)hash_hits,(unsigned long long)hash_misses,(unsigned long long)guest_hits,
             (unsigned long long)prefix_bytes,(unsigned long long)update_calls,(unsigned long long)update_checks,
@@ -2072,8 +2089,10 @@ const char *renderer_stats(void) {
         prof_up = prof_up_ns;
         prof_up_ns = 0;
         size_t n = strlen(stats_text);
-        snprintf(stats_text + n, sizeof stats_text - n, " | gpu %.0f cpu exec %.0f draw %.0f (pre %.0f key %.0f dyn %.0f sets %.0f tex %.0f (upload %.0f) vtx %.0f) submit %.0f ms",
-                 prof_gpu / 1e6, prof_exec / 1e6, prof_draw / 1e6, prof_pre / 1e6, prof_key / 1e6, prof_dyn / 1e6, prof_sets / 1e6,
+        char gpu_text[32] = "N/A";
+        if (prof_qp && g_vk.props.limits.timestampPeriod > 0) snprintf(gpu_text, sizeof gpu_text, "%.0f", prof_gpu / 1e6);
+        snprintf(stats_text + n, sizeof stats_text - n, " | gpu %s cpu exec %.0f draw %.0f (pre %.0f key %.0f dyn %.0f sets %.0f tex %.0f (upload %.0f) vtx %.0f) submit %.0f ms",
+                 gpu_text, prof_exec / 1e6, prof_draw / 1e6, prof_pre / 1e6, prof_key / 1e6, prof_dyn / 1e6, prof_sets / 1e6,
                  prof_tex / 1e6, prof_up / 1e6, prof_vtx / 1e6, prof_submit / 1e6);
         n = strlen(stats_text);
         snprintf(stats_text + n, sizeof stats_text - n, " | sets: driver %.0f cbuf %.0f ms, cache %llu hits %llu misses",
@@ -2171,6 +2190,7 @@ static bool gmem_miss_log_on(void) {
 void vk_exec_init(void) {
     prof = getenv("LARECOMP_VK_PROF") != NULL;
 #if defined(__linux__) && !defined(__ANDROID__)
+    trace_ticks = getenv("LARECOMP_ULAN_GPU_TRACE") && g_vk.props.limits.timestampComputeAndGraphics;
     if (g_vk.props.vendorID == 0x13B5) {
         // Auto only on the tested PanVK family. LARECOMP_ULAN_TILE=off keeps the
         // original snapshot path. "verify" compares both reads and stalls for readback.
@@ -2212,7 +2232,14 @@ void vk_exec_init(void) {
         ulan3 = u3 ? strtoul(u3, NULL, 0) & 7u : 7u;
         early_us = (ulan3 & U3_EARLY) ? (split ? strtoul(split, NULL, 0) : 9000) : 0;
         if (vk_tile_mode == 1) early_us = 0;
-        LOG("[r3] mask %u early_us %u\n", ulan3, early_us);
+        const char *first = getenv("LARECOMP_ULAN_FIRST_US");
+        unsigned long lead = first ? strtoul(first, NULL, 10) : 0;
+        first_us = lead && lead < early_us ? (unsigned)lead : early_us;
+        LOG("[r3] mask %u early_us %u first_us %u\n", ulan3, early_us, first_us);
+        const char *direct = getenv("LARECOMP_ULAN_DIRECT_CS");
+        ulan_direct_cs = direct && !strcmp(direct, "1") && strstr(g_vk.props.deviceName, "G610") &&
+                         !getenv("LARECOMP_VK_GMEM_FAST") && !getenv("LARECOMP_VK_NO_GMEM");
+        LOG("[direct-cs] enabled %d\n", ulan_direct_cs);
     }
 #endif
 #ifdef __ANDROID__
@@ -2229,7 +2256,7 @@ void vk_exec_init(void) {
     cbwin_wanted();
     gmem_miss_log_on();
 #endif
-    if (prof) {
+    if (prof || trace_ticks) {
         prof_up_ns = 0;
         VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = SUBS * 2};
         if (vkCreateQueryPool(g_vk.dev, &qi, NULL, &prof_qp) != VK_SUCCESS) prof_qp = VK_NULL_HANDLE;
@@ -5972,6 +5999,9 @@ static bool gmem_import(uint64_t size) {
     gmem_buf = buf;
     gmem_mem = mem;
     gmem_size = size;
+#if defined(__linux__) && !defined(__ANDROID__)
+    gmem_placed = false;  // A host pointer import replaced the placed heap.
+#endif
     LOG("[vk] guest heap imported for shader global memory: %llu MB\n", (unsigned long long)(size >> 20));
     return true;
 }
@@ -7577,6 +7607,9 @@ void vk_exec_reset(void) {
         gmem_mem = VK_NULL_HANDLE;
     }
     gmem_size = gmem_tried = 0;
+#if defined(__linux__) && !defined(__ANDROID__)
+    gmem_placed = false;
+#endif
     g_inplace_copy = -1;  // (the next boot reads the setting again: resolve_feedback)
     cbpatch_dedupe_reset(&g_cbpatch_dedupe);
 #ifdef __ANDROID__
@@ -8120,6 +8153,19 @@ static bool cs_writes_image(const ShaderInfo *si) {
 }
 #endif
 
+#if defined(__linux__) && !defined(__ANDROID__)
+// An empty translation table routes the entire dispatch to GMem. Only use
+// this for a placed heap that fits in one descriptor, never a host import.
+static bool prepare_direct_cs(void) {
+    if (!ulan_direct_cs || !gmem_placed || !gmem_buf || !gmem_size || g_vk.host_import ||
+        gmem_size > g_vk.props.limits.maxStorageBufferRange || g_debug_frame || AB("directcs") == 0) return false;
+    memset(gmap_tab, 0, sizeof gmap_tab);
+    gfast_n = 0;
+    direct_dispatches++;
+    return true;
+}
+#endif
+
 static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     snap_reason = "compute"; snapshots_invalidate(NULL);
     if (!st.program || !gx || !gy || !gz) return;
@@ -8195,15 +8241,26 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
         }
         LOG("\n");
     }
-#ifdef __ANDROID__
+#if defined(__linux__) && !defined(__ANDROID__)
+    bool direct_cs = cp->si->uses_gmem_map && prepare_direct_cs();
+    if (!direct_cs && cp->si->uses_gmem_map) gfast_prepare(cb);
+#elif defined(__ANDROID__)
     if (atomic_load_explicit(&gcopy_mode, memory_order_relaxed) && cp->si->uses_gmem_map) gcopy_prepare(1u << 5, cp->si->uses_gmem_store);
-    else
-#endif
+    else if (cp->si->uses_gmem_map) gfast_prepare(cb);
+#else
     if (cp->si->uses_gmem_map) gfast_prepare(cb);
+#endif
     VkDescriptorSet ds = stage_set(&cp->p, cp->p.set_layout[0], 0, 5, cp->si, NULL, NULL, gx, gy, gz, NULL, NULL, NULL);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, 0, 1, &ds, 0, NULL);
     vkCmdDispatch(cb, gx, gy, gz);
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (direct_cs && cp->si->uses_gmem_store) {
+        // gfast_finish has no copy to synchronize on this path.
+        vk_full_barrier(cb);
+        direct_writes++;
+    }
+#endif
     if (cp->si->uses_gmem_map && cp->si->uses_gmem_store) {
 #ifdef __ANDROID__
         bool gfast_handled = gfast_n > 0 || gfast_win.buffer != VK_NULL_HANDLE;
@@ -10258,14 +10315,21 @@ static void split_long_pass(void) {
 // partially prepared draw. Limit the number of in-flight chunks and leave menus alone.
 static void submit_at_target_change(void) {
     if (!early_us || !in_pass || g_debug_frame || g_gpuprof_frame ||
-        cum_draws - early_draws < 128 || !subs[cur_sub].main_begun ||
-        plat_now_ns() - early_start < (uint64_t)early_us * 1000) return;
+        cum_draws - early_draws < 128 || !subs[cur_sub].main_begun) return;
+    uint64_t elapsed = plat_now_ns() - early_start;
+    if (elapsed < (uint64_t)first_us * 1000) return;
     uint64_t frame = renderer_present_count();
+    // Let the GPU start sooner without shortening every subsequent batch.
+    // LARECOMP_AB=30:first alternates the lead threshold with the uniform one.
+    bool first = frame != early_frame || !early_count;
+    if (elapsed < (uint64_t)early_us * 1000 && (!first || AB("first") == 0)) return;
     extern bool widescreen_world_play(void), framepace_in_event(void);
     if (g_game_version != 190 || !g_scene_frame || frame - g_scene_frame > 1 || no_chunks_now() ||
         !widescreen_world_play() || framepace_in_event() || AB("early") == 0) return;
     if (early_frame != frame) { early_frame = frame; early_count = 0; }
     if (early_count >= 3) return;
+    if (prof || trace_ticks) LOG("[split] frame=%llu index=%u us=%llu draws=%llu\n", (unsigned long long)frame,
+                  (unsigned)early_count, (unsigned long long)(elapsed / 1000), (unsigned long long)(cum_draws - early_draws));
     renderer_submit();
     early_count++; early_total++;
 }

@@ -27,7 +27,9 @@ static VkSpan vk_transient_copy(const void *p, uint64_t n, unsigned align) {
     used += n;
     return (VkSpan){dest};
 }
-static unsigned early_us = 9000, cur_sub;
+static unsigned early_us = 9000, first_us = 9000, cur_sub;
+static bool prof, trace_ticks;
+#define LOG(...) fprintf(stderr, __VA_ARGS__)
 static uint64_t early_count, early_total;
 static uint64_t early_start, early_draws, early_frame, cum_draws = 128, g_scene_frame = 50, frame_id = 50,
                                                        now = 9000000;
@@ -41,7 +43,8 @@ bool widescreen_world_play(void) { return world; }
 bool framepace_in_event(void) { return event; }
 static int calls;
 static void renderer_submit(void) { calls++; }
-#define AB(x) (-1)
+static int first_ab = -1;
+#define AB(x) (strcmp((x), "first") == 0 ? first_ab : -1)
 
 // Generated in a temporary directory from the working tree at test time.
 #include "cache.inc"
@@ -89,6 +92,34 @@ int main(void) {
     frame_id++;
     submit_at_target_change();
     assert(calls == 4);
+    first_us = 2500;
+    frame_id++;
+    g_scene_frame = frame_id;
+    now = 2499999;
+    submit_at_target_change();
+    assert(calls == 4);
+    now++;
+    cum_draws = 127;
+    submit_at_target_change();
+    assert(calls == 4);
+    cum_draws++;
+    first_ab = 0;
+    submit_at_target_change();
+    assert(calls == 4);
+    first_ab = 1;
+    submit_at_target_change();
+    assert(calls == 5);
+    first_ab = -1;
+    now = 8999999;
+    submit_at_target_change();
+    assert(calls == 5);
+    now++;
+    submit_at_target_change();
+    assert(calls == 6);
+    early_us = 0;
+    frame_id++;
+    submit_at_target_change();
+    assert(calls == 6);
     size_t page = sysconf(_SC_PAGESIZE);
     unsigned char *p = mmap(0, page * 3, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     assert(p != MAP_FAILED && !mprotect(p + page, page, PROT_READ | PROT_WRITE));

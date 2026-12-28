@@ -196,6 +196,11 @@ def run_one(a, base, parent, name, profile=None):
         with (run / "start.log").open("w") as log:
             sp.run(cmd, check=True, cwd=run, stdout=log, stderr=sp.STDOUT, timeout=timeout + 20)
         validate(run, name)
+        if "gpu_period_ns" in meta:
+            from gpu import analyze
+
+            meta["gpu_trace"] = analyze(run, meta["gpu_period_ns"])
+            print("GPU diagnostic (estimated, main command buffers):", meta["gpu_trace"], flush=True)
         meta["status"] = "ok"
     finally:
         if meta["status"] == "running":
@@ -225,12 +230,22 @@ def bench(a):
         raise ValueError("udmabuf unavailable")
     original = inputs(a.data, a.cold)
     overrides = {}
+    if a.direct_cs:
+        overrides["LARECOMP_ULAN_DIRECT_CS"] = "1"
+    if a.sync_shaders:
+        overrides["LARECOMP_SYNC_SHADERS"] = "1"
+    if a.gpu_trace:
+        overrides["LARECOMP_ULAN_GPU_TRACE"] = "1"
     if a.tile:
         overrides["LARECOMP_ULAN_TILE"] = a.tile
     if a.split_us is not None:
         if not 0 <= a.split_us <= 100000:
             raise ValueError("split-us out of range")
         overrides["LARECOMP_ULAN3_SPLIT_US"] = str(a.split_us)
+    if a.first_us is not None:
+        if not 0 <= a.first_us <= (9000 if a.split_us is None else a.split_us):
+            raise ValueError("first-us must be between zero and split-us")
+        overrides["LARECOMP_ULAN_FIRST_US"] = str(a.first_us)
     base = dict(
         original,
         driver_sha256=digest(driver_path(a.icd)),
@@ -267,6 +282,10 @@ def bench(a):
                 for name in names:
                     if sp.run(["pgrep", "-x", "botwrecomp"], stdout=sp.DEVNULL).returncode != 1:
                         raise ValueError("close the active game before benchmarking")
+                    if a.gpu_trace:
+                        from gpu import calibrate
+
+                        base["gpu_period_ns"] = calibrate(ROOT, a.icd)
                     run_one(a, base, out, name, profile)
         finally:
             if inputs(a.data, a.cold) != original:
@@ -302,6 +321,10 @@ def main(argv):
     q.add_argument("--workers", type=int, default=8)
     q.add_argument("--tile", choices=["off", "direct"])
     q.add_argument("--split-us", type=int)
+    q.add_argument("--direct-cs", action="store_true", help="test direct compute access on a placed G610 heap")
+    q.add_argument("--sync-shaders", action="store_true", help="block on shader builds for no-skip comparisons")
+    q.add_argument("--gpu-trace", action="store_true", help="calibrate and log main command timestamps (diagnostic runs only)")
+    q.add_argument("--first-us", type=int, help="first submission threshold in microseconds (0 follows --split-us)")
     args = p.parse_args(argv)
     return args.action(args)
 

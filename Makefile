@@ -165,6 +165,7 @@ test-ulan:
 	python3 -B tools/test_pipeline_cache_save.py
 
 test-ulan-vulkan:
+	python3 -B tests/ulan/native/clock.py
 	python3 -B tests/ulan/native/render.py
 	python3 -B tools/test_pipeline_cache_save.py --vulkan
 	python3 -B tests/ulan/native/run.py --validate --sanitize
