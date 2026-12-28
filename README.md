@@ -1,169 +1,102 @@
 # BOTWRecompUlan
 
-《塞尔达传说：旷野之息》的 **Linux / 幽兰本** 移植，基于
-[mamcjr/BOTWRecompAndroid](https://github.com/mamcjr/BOTWRecompAndroid) 的 fork。
+BOTWRecompUlan 是《塞尔达传说：旷野之息》面向幽兰本的 Linux ARM64 静态重编译项目，基于 [BOTWRecompAndroid](https://github.com/mamcjr/BOTWRecompAndroid) 开发。
 
-这不是 Switch 模拟器：游戏代码被静态重编译成 C，再编译为原生 ARM64
-`botwgame.so`；游戏的 NVN 图形 API 由运行时翻译为 Vulkan。
+**需要自备合法提取的游戏文件。** 仓库和预编译包均不提供游戏本体、DLC、密钥、预生成的游戏代码或存档。当前重点验证游戏 **1.9.0**。
 
-目标机器是 **幽兰本（RK3588 / Mali-G610 MC4 / panthor / 6.12 vendor 内核）**。
-本仓库只包含移植代码和构建脚本，**不包含任何游戏文件**。
+## 项目情况
 
-## 当前状态
+幽兰本用户可以在桌面启动器里导入游戏文件，构建本机运行的 ARM64 游戏代码库。运行时将游戏的 NVN 图形命令转换为 Vulkan 命令，交给 Mesa PanVK 渲染。
 
-- 在 6.12 vendor 内核上可以启动、进入游戏，并正常游玩一段时间；
-- **已知问题**：进入特定场景后 GPU 报 `CS fault`，运行时报 `vkWaitSemaphores: -4 (device lost)`
-  并退出。该问题在 6.12/7.3.3、不同 panthor/Mesa 组合下都能复现，尚未解决；
-- 系统自带的 **Mesa 26.0.8 运行本游戏不稳定**（`vkEndCommandBuffer -2`），默认 Mesa 27 运行。
+针对 RK3588 和 Mali-G610，运行时通过 `memfd` 与 `udmabuf` 让 CPU 和 GPU 共享游戏内存，在渲染目标切换时提前提交任务，并对部分地形贴花直接读取瓦片内的颜色数据。项目还修复了压缩纹理视图越界导致的固定场景崩溃（`TILE_RANGE_FAULT`），已通过实机回归。
 
-因此：能跑，但**不承诺稳定**；遇到固定场景崩溃属于已知问题。
+下载、版本变更和各版已知问题见 [Ulan Releases](https://github.com/bin4re/BOTWRecompUlan/releases)。
 
-## 环境要求
+## 运行条件
 
-- 幽兰本（RK3588，Mali-G610），16 GB 内存；
-- 6.12 vendor 内核，`/dev/dri` 下可用的 panthor 驱动，Wayland 桌面会话；
-- 约 30 GB 空闲磁盘（游戏数据 + 构建产物）；
-- `/dev/udmabuf`（默认启用零拷贝运行游戏，否则回退到拷贝模式运行会不稳定）。
+- **实测硬件**：幽兰本（Yourland），瑞芯微 Rockchip RK3588 SoC，集成 Arm Mali-G610 MC4 GPU，16 GB 共享内存。
+- **实测系统**：Ubuntu 26.04 LTS（Linux ARM64 / aarch64），Wayland 桌面，`6.12.69-jiuqi+` 内核。内核驱动为 Panthor，Vulkan 用户态驱动为 Mesa PanVK。其他 RK3588 设备需另行核对驱动、动态库和内存配置。
+- 建议预留至少 30 GB 可用空间，另计原始游戏文件、DLC 和其他游戏版本。
+- 当前用户需要能访问 `/dev/dri` 和读写 `/dev/udmabuf`。建议 `size_limit_mb` 至少为 `4096`。
+- 建议使用随包的 Mesa 27 PanVK。测试机的系统 Mesa 26.0.8 曾出现 `vkEndCommandBuffer -2`。
+- 首次游戏代码构建需要 Clang、LLD、Python 虚拟环境和生成器依赖。请在幽兰本图形桌面的终端中运行命令。
 
-## 方式一：使用预编译版（推荐给普通兰友）
+## 使用预编译包
 
-1. 从 [Releases](https://github.com/bin4re/BOTWRecompUlan/releases) 下载 Linux aarch64 压缩包并解压；
-2. 进入目录，首次运行 `./scripts/setup.sh`（创建 `tools/venv`，检查编译器）；
-3. 准备自己的游戏文件（见下一节）；
-4. 运行 `./run-botw.sh`，在启动器菜单里选择游戏目录，并点击构建游戏代码；
-5. 构建完成后即可进入游戏。
+1. 从 [Ulan Releases](https://github.com/bin4re/BOTWRecompUlan/releases) 下载 Linux aarch64 压缩包和同一版本的 `SHA256SUMS`，放在同一目录。运行 `sha256sum -c SHA256SUMS`，校验通过后解压。
+2. 进入解压后的 `BOTWRecompUlan-linux-aarch64` 目录。如果缺少系统依赖，先运行 `./scripts/setup.sh --system`，该选项会通过 apt 安装软件包。系统依赖已就绪时只需运行 `./scripts/setup.sh`。两种方式都会创建 `tools/venv` 并安装 Python 依赖。
+3. 运行 `./run-botw.sh`。在 **Game Files** 里选择自己提取的游戏目录，目录下应有 `exefs/` 和 `romfs/`（或 `romfs.bin`）。选择 **Set up game files**，等待首次构建完成，再选择 **PLAY**。
 
-Release 包只包含运行时、`tools/`、`gamelib-src/` 和脚本，**不包含**
-`v190/`、`botwgame.so`、`generated/` 或任何游戏资源。
+启动器设置入口为 **SETTINGS**。游戏中可按 `F1`、`Esc` 或手柄的 `Minus + Plus` 打开菜单。首次进入新区域时可能因编译着色器而短暂卡顿。
 
-## 方式二：从源码构建
+## 升级、存档与配置
+
+更新前退出游戏，备份当前数据目录下各版本的 `save/` 和 `botwrecompandroid.ini`。**配置文件和默认数据目录保留原名**，无需手动改名。
+
+- 启动目录已有 `extracted/` 时，使用该目录的上级作为数据根目录，即项目或便携包所在目录。
+- 普通 Linux 安装默认使用 `$XDG_DATA_HOME/botwrecompandroid/`，未设置 `XDG_DATA_HOME` 时使用 `~/.local/share/botwrecompandroid/`。
+- 设置 `LARECOMP_DATA_ROOT` 时，程序直接使用指定目录，不再自动追加游戏版本目录。检查启动日志的 `[paths] data:` 可确认实际位置。
+
+| 游戏版本 | 相对数据根目录的位置 |
+|---|---|
+| 1.0.0 | `extracted/`、`save/` |
+| 1.6.0 | `v160/extracted/`、`v160/save/` |
+| 1.8.2 | `v182/extracted/`、`v182/save/` |
+| 1.9.0 | `v190/extracted/`、`v190/save/` |
+
+`game_version.txt` 记录当前选择，例如 `190`。各版本支持程度可能不同。若更新后提示重建游戏代码，在启动器中重新构建，不要删除存档。
+
+## 性能与兼容性
+
+幽兰本建议先用 FSR1、50% 内部渲染分辨率和 1280×720 输出。实际表现随场景、视角、驱动、温度和着色器缓存状态变化。对照数据和测试方法见下方技术记录。
+
+需要排查画面问题时，以下命令只影响本次启动。每次只改一个选项，便于比较。
 
 ```sh
-git clone https://github.com/bin4re/BOTWRecompUlan
+# 贴花、草地或道路异常时，恢复反馈复制
+LARECOMP_ULAN_TILE=off ./run-botw.sh
+
+# 排查提前提交导致的时序问题，保留缓存优化
+LARECOMP_ULAN3_SPLIT_US=0 ./run-botw.sh
+
+# 检查零拷贝设备和容量上限
+ls -l /dev/udmabuf
+cat /sys/module/udmabuf/parameters/size_limit_mb
+```
+
+启动脚本检测到可用的 `/dev/udmabuf` 时设置 `LARECOMP_VK_MEMFD=1`。否则会设为 `0`，这一模式只建议用于排查。不要用 `sudo` 运行游戏。遇到问题请向 [Ulan Issues](https://github.com/bin4re/BOTWRecompUlan/issues) 提供版本、内核、Mesa 驱动、复现步骤和相关错误日志，请勿附带游戏文件或密钥。
+
+## 从源码构建
+
+```sh
+git clone --branch ulan https://github.com/bin4re/BOTWRecompUlan.git
 cd BOTWRecompUlan
-./scripts/setup.sh --system        # 可选：安装构建依赖（需要 sudo）
-./scripts/setup.sh                 # 创建 tools/venv
-
-./scripts/build-mesa.sh            # 构建 Mesa 27 到 deps/（或解压预编译 Mesa 到 deps/）
-
-# 游戏文件（以自己的 1.9.0 提取物为例）
-mkdir -p v190
-cp -r /path/to/extracted v190/
-echo 190 > game_version.txt
-
-make gen -j$(nproc)                # 生成 C 代码（耗时较长）
-make -j$(nproc)                    # 构建 build/botwrecomp 和 botwgame.so
+./scripts/setup.sh --system   # 依赖已齐时改用 ./scripts/setup.sh
+./scripts/build-mesa.sh       # 已配置对应 Mesa 27 时可跳过
+make -j5 build/botwrecomp
 ./run-botw.sh
 ```
 
-如果只想先构建运行时、不生成游戏代码，也可以直接 `make -j$(nproc)`，
-之后在启动器菜单里构建游戏代码。
-
-## 游戏文件
-
-本仓库不提供、也不下载游戏文件。需要自备对应版本的游戏提取物：
-
-| 游戏版本 | 数据目录 |
-|---|---|
-| 1.0.0 | `extracted/`（仓库根目录） |
-| 1.6.0 | `v160/extracted/` |
-| 1.8.2 | `v182/extracted/` |
-| 1.9.0 | `v190/extracted/` |
-
-`game_version.txt` 记录当前版本（例如 `190`）。也可以在启动器菜单里选择/导入游戏目录，
-程序会自动创建对应的版本目录、存档和缓存。
-
-`v190/`、`generated/`、`game_version.txt` 都属于本地数据，已在 `.gitignore` 中忽略，
-**不要提交到仓库**。
-
-## Mesa 27
-
-系统 Mesa 26.0.8 的 panvk 在 BOTW 上会触发 `vkEndCommandBuffer -2`，因此需要 Mesa 27：
-
-- 预编译包：Release 自带 `deps/mesa/libvulkan_panfrost.so`，
-  `run-botw.sh` 首次运行会自动生成 `deps/mesa-icd/panfrost_devel.json`；
-- 或运行 `./scripts/build-mesa.sh`，脚本会拉取并构建固定版本的 Mesa 27，
-  输出到 `deps/mesa/`，并生成 ICD 描述文件。
-
-`run-botw.sh` 会自动使用 `deps/mesa-icd/panfrost_devel.json`；没有找到时退回系统驱动，
-但系统 Mesa 26 无法运行游戏。
-
-Mesa 构建依赖（脚本 `--system` 会安装）：
-
-```
-clang lld meson ninja-build pkg-config python3-mako
-llvm-21-dev libllvmspirvlib-21-dev
-libdrm-dev libwayland-dev libwayland-egl-backend-dev libdisplay-info-dev
-libshaderc-dev
-```
-
-## 零拷贝（建议默认开启）
-
-BOTW 的 guest heap 约 **3.1 GB**。不开零拷贝时走 CPU 拷贝路径，帧率明显下降，
-场景切换时也更容易卡顿/崩溃；建议把 memfd + udmabuf 零拷贝作为默认配置。
-
-### 检查
+这会先编译运行时。游戏代码可以在启动器里生成。若要手动构建 1.9.0，请先准备好 `v190/extracted/`，再执行以下命令。
 
 ```sh
-ls -l /dev/udmabuf
-cat /sys/module/udmabuf/parameters/size_limit_mb   # 需要 >= 4096
+mkdir -p extracted
+printf '190\n' > game_version.txt
+make gen EXEFS="$PWD/v190/extracted/exefs"
+make -j5
+cp -i build/botwgame.so build/botwgame.so.id v190/extracted/
+./run-botw.sh
 ```
 
-### 开启
+已有游戏代码库时请先备份，替换时同时更新 `.so` 和 `.so.id`。`generated/`、`botwgame.so`、版本目录、配置和缓存均为本地数据，不要提交或打包。更多细节见 [Linux 构建说明](docs/linux.md)。
 
-6.12 vendor 内核默认是 `# CONFIG_UDMABUF is not set`，需要重新配置内核：
+## 技术记录
 
-- `CONFIG_DMA_SHARED_BUFFER=y`
-- `CONFIG_MEMFD_CREATE=y`
-- `CONFIG_UDMABUF=y`（6.12 上游是 `bool`，只能内建；如果内核树已改成
-  `tristate`，也可以 `=m` 后 `modprobe udmabuf`）
+- [固定场景 GPU 崩溃：从 `device lost` 追到压缩纹理视图越界](docs/records/2026-12-28-01-g610-tile-range-fault.md)
+- [RK3588 / Mali-G610 性能优化：四轮实验、画质校验和回退方法](docs/records/2026-12-28-02-rk3588-vulkan-performance.md)
 
-改完重新编译/安装内核（或模块），重启。
+## 上游与许可
 
-BOTW 需要约 3.1 GB 的 udmabuf 上限：
+幽兰本移植由 [BOTWRecompAndroid](https://github.com/mamcjr/BOTWRecompAndroid) 分叉，源自 [LAS Recomp](https://github.com/peiikai/LASRecomp)。项目按需移植共享运行时、渲染正确性和数据安全修复。Android 专用功能与默认设置不自动进入幽兰本版。
 
-- 内建：启动参数加 `udmabuf.size_limit_mb=4096`；
-- 模块：`/etc/modprobe.d/udmabuf.conf` 写
-  `options udmabuf size_limit_mb=4096`；
-- 权限：`/dev/udmabuf` 默认 `root:kvm 660`，可加 udev 规则
-  `KERNEL=="udmabuf", MODE="0666"`，或把当前用户加入 `kvm` 组。
-
-### 验证
-
-启动日志里应看到：
-
-```
-[vk] udmabuf heap: type 0
-[vk] guest heap 3120 MB is GPU memory (memfd+udmabuf ...)
-```
-
-`run-botw.sh` 检测到 `/dev/udmabuf` 会自动设置 `LARECOMP_VK_MEMFD=1`。
-没有时回退到 `LARECOMP_VK_MEMFD=0` 拷贝模式，只建议临时排查，不建议日常使用。
-
-## 已知问题
-
-- 特定场景的 GPU `CS fault`（见上），目前无解；
-- 首次启动/首次进入新区域需要编译 shader，会明显卡顿；
-- 首次 `make gen` / 菜单构建游戏代码耗时较长，需要足够内存和磁盘；
-- SSH 会话里直接启动会报 `SDL_Vulkan_CreateSurface: Vulkan can't find any displays`，
-  请在幽兰本桌面会话中运行。
-
-## 目录说明
-
-```
-runtime/       移植后的运行时源码
-tools/         游戏代码生成器（Python）
-scripts/       setup.sh / build-mesa.sh
-deps/          Mesa 27 和 ICD（本地生成，已忽略）
-build/         运行时和游戏库构建产物（已忽略）
-v190/          玩家数据目录（已忽略）
-generated/     生成的重编译 C 代码（已忽略）
-```
-
-更详细的构建说明见 [docs/linux.md](docs/linux.md)。
-
-## 致谢与许可
-
-- 上游：[BOTWRecompAndroid](https://github.com/mamcjr/BOTWRecompAndroid)
-- 引擎：[LAS Recomp](https://github.com/peiikai/LASRecomp)
-- 本仓库遵循上游的 MIT 许可证，见 [LICENSE](LICENSE)。
+项目主体遵循 [MIT 许可](LICENSE)。第三方归属及例外见 [NOTICE.md](NOTICE.md)。Linux 桌面构建不链接 Android 的 LSFG 模块。Mesa、ImGui、字体等组件各自遵循其许可。

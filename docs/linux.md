@@ -29,7 +29,7 @@ make -j$(nproc)                  # build/botwrecomp、build/botwgame.so
 
 ## Mesa 27
 
-`scripts/build-mesa.sh` 固定 Mesa commit `6c2135ab76`，meson 选项：
+`scripts/build-mesa.sh` 固定到实测的 Mesa 27.0.0-devel 提交 `31ffcd5c6056fe6c07d7fca86ecef1ba7fc49183`。Meson 使用以下选项。
 
 ```
 --buildtype=release -Dplatforms=wayland
@@ -59,15 +59,25 @@ cat /sys/module/udmabuf/parameters/size_limit_mb   # >= 4096
   `/etc/modprobe.d/udmabuf.conf` 的 `options udmabuf size_limit_mb=4096`；
 - 权限：`/dev/udmabuf` 对当前用户可读写（kvm 组或 udev `MODE="0666"`）。
 
-`run-botw.sh` 会自动检测并设置 `LARECOMP_VK_MEMFD=1`；没有设备时回退到
-拷贝模式（`0`），仅用于临时排查。
+`run-botw.sh` 检测到设备可读写时设置 `LARECOMP_VK_MEMFD=1`，否则设置为 `0`。Linux 不包含完整的 Android 拷贝实现，建议只在临时排查时关闭此选项。
 
 ## 游戏数据
 
-启动器按版本使用 `v160/`、`v182/`、`v190/`，1.0.0 使用根目录的
-`extracted/`。这些目录和 `generated/` 都是本地数据，不提交。
+根目录已有 `extracted/` 时，启动器按版本使用项目目录内的 `v160/`、`v182/`、`v190/`，1.0.0 使用根目录的 `extracted/`。否则默认使用 `$XDG_DATA_HOME/botwrecompandroid/` 或 `~/.local/share/botwrecompandroid/`。设置 `LARECOMP_DATA_ROOT` 时直接使用指定版本的数据目录。原配置名 `botwrecompandroid.ini` 保留。数据目录和 `generated/` 都不提交。
 
-## 已知问题
+## 回归与排查
 
-固定场景 GPU `CS fault` / `device lost`，在 6.12 与 7.3.3、不同 panthor
-和 Mesa 27 下均可复现；目前未解决。
+持续维护的安装和构建步骤放在本文。针对具体问题的调查、实验和复测放在 `docs/records/`，按 `YYYY-MM-DD-NN-英文主题.md` 命名。日期取北京时间的整理日，`NN` 是当天两位序号。正文另写实际测试日期、提交、测试环境、失败尝试和适用范围。版本变更写入发布说明。新增记录时在项目首页补充入口。
+
+- [固定场景崩溃的诊断和修复](records/2026-12-28-01-g610-tile-range-fault.md)
+- [四轮性能实验和实机验证](records/2026-12-28-02-rk3588-vulkan-performance.md)
+
+`f8335c9` 修正了压缩纹理整数视图的渲染范围。曾触发 `TILE_RANGE_FAULT` 的 262×40 纹理按 4×4 块换算后为 66×10。再次遇到 GPU 故障时请保留内核异常类型、设备驱动版本及复现位置。
+
+- `LARECOMP_ULAN_TILE=off` 恢复普通快照，`verify` 仅用于校验，会等待 GPU 读回结果。
+- `LARECOMP_ULAN3_SPLIT_US=0` 关闭提前提交，默认阈值为 9000 微秒。
+- `LARECOMP_ULAN3=0` 关闭第三轮可选优化，`LARECOMP_ULAN_OPT=0` 关闭第一轮可选优化。
+
+## 制作发行包
+
+在干净的 ARM64 源码目录编译好运行时和 Mesa 后运行 `./scripts/package-ulan.sh`。脚本只打包允许分发的运行文件、工具、项目界面资源和许可，生成压缩包及 `SHA256SUMS`。不要把本机的 `extracted/`、`v190/`、缓存、虚拟环境或已生成的游戏代码库放进压缩包。
