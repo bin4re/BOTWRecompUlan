@@ -4,7 +4,7 @@ set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
-MESA_COMMIT=6c2135ab76
+MESA_COMMIT=31ffcd5c6056fe6c07d7fca86ecef1ba7fc49183
 SRC="$ROOT/deps/mesa-src"
 BUILD="$ROOT/deps/mesa/build"
 ICD="$ROOT/deps/mesa-icd"
