@@ -156,6 +156,15 @@ $(B)/rt/%.o: runtime/%.m $(RT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CC) $(RTFLAGS) -fobjc-arc -c $< -o $@
 
+.PHONY: test-ulan test-ulan-vulkan
+test-ulan:
+	python3 -B -m unittest discover -s tests/ulan -v
+	python3 -B tests/ulan/native/run.py --cpu-only --sanitize
+	python3 -B tools/ulan/ulan.py panvk selftest
+
+test-ulan-vulkan:
+	python3 -B tests/ulan/native/run.py --validate --sanitize
+
 # linked to a temp file, then renamed over: a copy of the game still running keeps its (old) file - relinking in
 # place gets running copies killed by macOS (code signature of the changed pages). The temp file keeps the real name
 # (in a folder of its own): on Windows the import library records the name the game code library loads it by.

@@ -1,0 +1,98 @@
+# 幽兰本 Linux 开发者工具
+
+[上游基准格式](../BENCHMARK.md) · [PanVK 深度诊断](../../tools/ulan/panvk/README.md) · [崩溃排查](../records/2026-12-28-01-g610-tile-range-fault.md) · [性能实验](../records/2026-12-28-02-rk3588-vulkan-performance.md)
+
+适用于 Linux ARM64 源码工作树。主入口是 `python3 tools/ulan/ulan.py`，Python 3.10 及以上，仅用标准库。普通发行包不带这套工具。以下命令都从仓库根目录执行，使用已登录桌面的普通用户。
+
+## 1. 不启动游戏的检查
+
+先按 [Linux 指南](../linux.md) 安装构建依赖。测试使用真实工作树的源码，修改私有函数名或移动边界后，可能需要同步更新 `tests/ulan/native/run.py` 的提取标记。测试在临时目录内编译，不改动运行时源码。
+
+```sh
+# 统计、隔离、上传缓存、着色器哈希、保护页、提交条件及模拟 GPU 故障
+make test-ulan
+
+# 需要指定普通 PanVK ICD，安装 Khronos 验证层
+export VK_DRIVER_FILES="$PWD/deps/mesa-icd/panfrost_devel.json"
+make test-ulan-vulkan
+
+# 也可按需要分别执行
+python3 -B -m unittest discover -s tests/ulan -v
+python3 tests/ulan/native/run.py --cpu-only --sanitize
+python3 tests/ulan/native/run.py       # 运行离屏测试，不启用验证层
+python3 tools/ulan/ulan.py panvk selftest
+```
+
+`make test-ulan` 需要 C 编译器、UBSan 运行库和 Vulkan 头文件，模拟故障不需要实际 GPU。离屏测试另需 Clang、SDL3、Vulkan 开发包和 `pkg-config`。可通过 `CC` 指定缓存测试编译器，`CLANG` 指定离屏编译器。离屏测试先断言附件范围正确，再提交命令，避免把已知越界工作发给 GPU。
+
+## 2. 准备可重复的输入
+
+只支持游戏 1.9.0。先退出游戏，准备一个能正常加载的独立存档副本、设置及缓存。给 `--data` 的目录应包含 `save/`、`botwrecompandroid.ini`、`cache/` 和 `extracted/`。已有游戏代码库 `extracted/botwgame.so` 及游戏输入须可用。可以通过 `--extracted` 单独指定游戏输入。存档和缓存内部不允许符号链接。没有缓存时传 `--cold`。
+
+```sh
+make -j5 build/botwrecomp
+umask 077
+work=$(mktemp -d "$HOME/ulan-bench.XXXXXXXX")
+data="$PWD/v190"  # 按需改成存档副本的绝对路径
+icd="$PWD/deps/mesa-icd/panfrost_devel.json"
+ulan() { python3 tools/ulan/ulan.py "$@"; }
+bench() { ulan bench --data "$data" --icd "$icd" "$@"; }
+ulan doctor --data "$data" --icd "$icd"
+bench plateau-heavy --out "$work/baseline"    # 默认只预检，不启动游戏
+```
+
+使用本分支构建的运行时。旧 RC1 正式程序缺少 Linux 普通帧回调。`doctor` 检查架构、程序、DRM、udmabuf、ICD 路径和指定的输入，不能代替实际创建 Vulkan 设备。SSH 会话没有桌面环境时，给 `bench` 加 `--systemd`，通过同一用户已登录的图形会话启动。两种方式都需要 `pgrep`。
+
+每次启动都在 `--out` 下创建新的私有目录。测试复制作业所需的设置、存档和应用缓存，另设空的 XDG 缓存目录，运行时再使用独立存档副本。`--cold` 从空应用缓存开始，不清空系统页缓存。只有 `extracted` 通过符号链接共用，这不是文件系统沙箱。仅使用可信的程序和游戏输入，测试期间不要运行其他实例、重建游戏代码或修改原数据。工具在批次前后核对源存档、设置及所用应用缓存的内容指纹。
+
+**不要把整个测试目录提交到 Git 或上传到 Issues。** 目录含私人副本、游戏输入链接、日志和本机路径。用独立目录存放每一组实验，预留足够空间。工具不主动删除失败现场。
+
+## 3. 固定机位和自定义机位
+
+以下机位在初始台地使用相同位置 `-1038 251 1815`、时间 165、天气 0。选用能够在此处保持稳定的存档。进度、事件、重生点或碰撞可能使场景校验失败。原崩溃路线不属于这三个机位。
+
+| 名称 | 水平角 | 俯仰角 | 用途 |
+|---|---:|---:|---|
+| `plateau-heavy` | 105° | −9° | 高复制地形贴花 |
+| `plateau-light` | 155° | −7° | 低复制对照 |
+| `plateau-view` | 0° | 0° | 远景对照 |
+
+```sh
+bench --all --out "$work/baseline" --run
+ulan stats "$work/baseline"
+
+# 每轮重新启动独立进程，默认每个机位计时 17 秒
+bench plateau-view --repeat 2 --window 30 --out "$work/view" --run
+```
+
+固定游戏目标帧率 30，默认着色器工作线程 8，可通过 `--workers` 调整。预热最少 5 秒，要求平静期 3 秒，预热上限 15 秒。`--window` 接受 5～600 秒，`--repeat` 接受 1～30。计时不包括启动、载入、镜头转向、预热和收尾。普通桌面启动与 `--systemd` 均设有超时保护。
+
+自定义机位用下例替换六个字段，保存为独立 JSON。名称最多 31 个 ASCII 字母、数字、下划线或连字符。时间取值 `[0,360)`，天气为 0～8 的整数。载入位置不安全或未通过校验时，修改输入或更换测试副本，不放宽校验阈值。
+
+```sh
+printf '%s\n' '{"scene":"cliff-test","pos":[-1038,251,1815],"time":165,"weather":0,"yaw":105,"pitch":-9}' > "$work/custom.json"
+bench --scene-file "$work/custom.json" --out "$work/custom" --run
+```
+
+## 4. 性能对照
+
+```sh
+# A 关闭瓦片读取，B 保持自动选择。按 A→B、B→A 运行
+bench plateau-heavy --tile off --out "$work/A" --run
+bench plateau-heavy --out "$work/B" --run
+bench plateau-heavy --out "$work/B" --run
+bench plateau-heavy --tile off --out "$work/A" --run
+ulan compare "$work/A" "$work/B"
+```
+
+可另用 `--split-us 0` 关闭提前提交，用 `--binary` 选择另一份支持相同回调的构建。启动子进程会清理继承的游戏和 Vulkan 调试环境变量。参数写入 `run.json`，不要靠外层 `export LARECOMP_…` 改变实验。核实日志的 `[tile] mode`、`[r3]` 和实际命中，避免把无命中的功能当作性能差异的原因。
+
+- `stats` 接受单次目录、其 `test.scene.out` 或多次运行的父目录。旧版无 `run.json` 的结果仅用于复算，单独处理每个历史机位，旧数据可能共用 `plateau` 名称。
+- `compare` 计算 B 相对 A 的变化。核对机位、存档、应用缓存、设置、驱动和已有的游戏代码库等元数据。两组可改变程序、工作线程或实验开关，工具会列出差异。同组不能混入不同开关或程序。先控制变量，再解释结果。
+- 只接受 `status=ok` 的有效窗口。逐帧检查 `window=1`、帧数与序号连续性。帧率为 `1000 × 帧数 / 总帧时毫秒数`。默认 P50/P95/P99 与运行时一致，在升序数组取 `floor((n-1) × p)`。另列 `p99_nearest_rank_ms`，其下标为 `ceil(n × 0.99)-1`。1% Low 和 0.1% Low 取最慢对应比例帧的平均帧时换算帧率。
+- `over_15fps_budget_pct` 表示超过 66.67 ms 的比例，另列超过 100/200 ms 的比例。Linux 使用完整帧周期，超过 100 ms 的帧仍计入。`cpu_ms` 是扣除阻塞时间后的墙钟估算，`gpu_wait_ms` 是 CPU 等待 GPU 的时间。`gpu_ms=N/A` 代表没有完整 GPU 执行时间，不能用等待值替代。
+- `skipped_draws` 表示跳过的绘制次数。跳绘差异、温度和后台任务都可能干扰结果。不可只看平均 FPS，需结合 P99、编译、命中次数及人工画质检查。截图、验证层和插桩驱动应单独运行。
+
+## 5. 故障处理
+
+先看单次目录中的 `start.log`、`v190/botwrecomp.log` 和 `test.scene.out/report.json`。若出现 `harness_error`，按失败阶段排查存档、位置、锁时和相机。未完成的目录会导致整组统计失败，请保留现场并对有效目录显式运行 `stats`。GPU 丢失时按 [PanVK 诊断指南](../../tools/ulan/panvk/README.md) 使用独立驱动复现。没有内核日志权限可以用 `--no-kernel`，不要以 root 运行游戏。

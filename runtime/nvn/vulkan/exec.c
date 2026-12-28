@@ -563,7 +563,18 @@ void vk_pace_frame(void) {
 #endif
     extern bool g_benchmark;
     extern void benchmark_frame(double period, double busy, double game, double render, double gpu);
+#if defined(__linux__) && !defined(__ANDROID__)
+    // The regular frame callback below belongs to Android. On the Linux single-threaded
+    // path count every non-initial interval exactly once, including hitches.
+    if (g_benchmark) {
+        extern void benchmark_vfr(void);
+        benchmark_vfr();
+        double work = (p > wt ? p - wt : 0) / 1e6;
+        if (!first) benchmark_frame(p / 1e6, work, work, -1, -1);
+    }
+#else
     if (g_benchmark && !first && p > 100000000ull) benchmark_frame(p / 1e6, (p > wt ? p - wt : 0) / 1e6, (p > wt ? p - wt : 0) / 1e6, -1, -1);  // (its window keeps these too)
+#endif
     if (first || p > 100000000ull) return;  // (loading, a hitch: not a pace)
     double busy = (p > wt ? p - wt : 0) / 1e6;
 #ifdef __ANDROID__

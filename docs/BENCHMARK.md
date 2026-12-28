@@ -1,5 +1,7 @@
 # Built-in benchmark diagnostics
 
+For Linux ARM64, see the [Ulan developer guide](development/ulan.md). The single-threaded Linux path records all non-initial frame intervals, including hitches. GPU time and separate render-thread time are unavailable there. `gpu_wait_ns` measures CPU wait time.
+
 `LARECOMP_BENCHMARK=<scene file>` enables the harness; without it the counters, clocks and trace allocations are disabled. Scenes use scratch saves and scratch settings. `tools/benchmark-scenes.txt` documents the scene format.
 
 Report format 2 adds a bounded cooling gate at the title before every scene/repeat: `thermal_max = 0..6` (Android thermal status, default -1 disables it), `thermal_wait_s = 1..3600` (default 300). An unavailable status or timeout gives `harness_error` at `cooling`, with elapsed wait and observed statuses. It does not silently proceed with a hot device. The title is still rendered while waiting.

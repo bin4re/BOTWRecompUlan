@@ -1,4 +1,4 @@
-// The built-in benchmark, Android and game version 1.9.0 only. LARECOMP_BENCHMARK=<scene file>: each scene runs from a
+// The built-in benchmark, Android and Linux, game version 1.9.0 only. LARECOMP_BENCHMARK=<scene file>: each scene runs from a
 // scratch copy of the player's save (position, time, Blood Moon and hearts edited in the copy, then a reboot in place and
 // the game's own load), holds its time and weather, turns the camera to its angles with the stick, warms up, measures,
 // and <scene file>.out/ gets report.json, report.csv and frames.csv. Without the variable none of this runs.
@@ -578,10 +578,18 @@ static double wrap180(double a) { while (a > 180) a -= 360; while (a < -180) a +
 void benchmark_vfr(void) {
     uint64_t w = read_ptr(GA(WORLD_MGR));
     if (!w) return;
-    if (hold_time && time_mgr && !time_written) {  // (once: the game takes the new time; a step of 0 keeps it there)
-        RDF(time_mgr + TM_NEW_TIME) = scenes[cur_scene].time;
-        RDF(time_mgr + TM_STEP) = 0;
-        time_written = true;
+    if (hold_time && time_mgr) {
+        bool apply = !time_written;
+#if defined(__linux__) && !defined(__ANDROID__)
+        // The game can resume its clock during arrival. Reassert the requested
+        // time without relaxing the independent end-of-window drift check.
+        apply = apply || fabs(RDF(time_mgr + TM_TIME) - scenes[cur_scene].time) > 0.001 || RDF(time_mgr + TM_STEP) != 0;
+#endif
+        if (apply) {
+            RDF(time_mgr + TM_NEW_TIME) = scenes[cur_scene].time;
+            RDF(time_mgr + TM_STEP) = 0;
+            time_written = true;
+        }
     }
     if (hold_weather) {
         int v = scenes[cur_scene].weather;
