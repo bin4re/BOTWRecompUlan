@@ -71,7 +71,7 @@ static bool writable(const char *dir) {
 
 static void fail(const char *msg) {
     fprintf(stderr, "%s\n", msg);
-    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "BOTWRecompAndroid", msg, NULL);
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, RT_PRODUCT_NAME, msg, NULL);
     exit(1);
 }
 
@@ -213,7 +213,7 @@ void rt_paths_init(void) {
                  "next to the program. Move the \"BOTWRecompAndroid\" folder somewhere you can write to (e.g. Documents or "
                  "Desktop, not Program Files) and start it again.", root);
 #else
-        snprintf(msg, sizeof msg, "BOTWRecompAndroid can't write to its data folder:\n%s", root);
+        snprintf(msg, sizeof msg, RT_PRODUCT_NAME " can't write to its data folder:\n%s", root);
 #endif
         fail(msg);
     }

@@ -28,6 +28,16 @@ extern "C" {
 
 #define RT_BUNDLE_ID "com.mamcjr.botwrecompandroid"
 
+// Display identity only. Existing save folders, settings and bundle IDs stay compatible.
+#if defined(__linux__) && !defined(__ANDROID__)
+#define RT_ULAN_DESKTOP 1
+#define RT_PRODUCT_NAME "BOTWRecompUlan"
+#define RT_ULAN_VERSION "0.4.11-ulan.2-rc1"
+#else
+#define RT_ULAN_DESKTOP 0
+#define RT_PRODUCT_NAME "BOTWRecompAndroid"
+#endif
+
 void rt_paths_init(void);         // first thing in main(), after plat_init
 const char *rt_data_root(void);   // absolute
 bool rt_dev_mode(void);           // dev / portable mode (rule 2 above): e.g. a source checkout

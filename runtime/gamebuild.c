@@ -192,7 +192,10 @@ static bool find_tools(Tools *t) {
     e = getenv("LARECOMP_CC");
     if (e && *e) snprintf(t->cc, sizeof t->cc, "%s", e);
     else if (rt_resource("zig" SEP "zig" PLAT_EXE_SUFFIX, NULL, t->cc, sizeof t->cc)) t->zig = true;
-#ifndef _WIN32
+#if RT_ULAN_DESKTOP
+    // Installed Linux packages also use the system compiler when data lives under XDG.
+    else if (file_exists("/usr/bin/clang")) snprintf(t->cc, sizeof t->cc, "/usr/bin/clang");
+#elif !defined(_WIN32)
     else if (rt_dev_mode() && file_exists("/usr/bin/clang")) snprintf(t->cc, sizeof t->cc, "/usr/bin/clang");
 #endif
     else return false;
@@ -559,7 +562,7 @@ bool gamebuild_run(const char *game_dir, const GameBuildOpts *o, char *why, size
     if (!registered) registered = true, atexit(end_all);
     Tools t;
     if (!find_tools(&t)) {
-        snprintf(why, why_size, "the game code builder is missing from this copy of BOTWRecompAndroid");
+        snprintf(why, why_size, "the game code builder is missing from this copy of " RT_PRODUCT_NAME);
         return false;
     }
     char work[1100], lib[1100], tmp[1100];

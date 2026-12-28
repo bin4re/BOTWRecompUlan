@@ -2267,6 +2267,9 @@ void ui_window_init(void) {
             getenv("TU_DEBUG") ? getenv("TU_DEBUG") : "");
     }
 #endif
+#if RT_ULAN_DESKTOP
+    SDL_SetAppMetadata(RT_PRODUCT_NAME, RT_ULAN_VERSION, NULL);
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) FATAL("SDL_Init: %s\n", SDL_GetError());
     int win_w = 1280, win_h = 720;
     if (getenv("LARECOMP_WINDOW")) sscanf(getenv("LARECOMP_WINDOW"), "%dx%d", &win_w, &win_h);
@@ -2282,7 +2285,7 @@ void ui_window_init(void) {
                                             getenv("LARECOMP_HOST_INPUT") || getenv("LARECOMP_BIND_TEST"));
         if (scripted) SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
     }
-    window = SDL_CreateWindow("BOTWRecompAndroid", win_w, win_h, wflags);
+    window = SDL_CreateWindow(RT_PRODUCT_NAME, win_w, win_h, wflags);
 #ifdef __ANDROID__
     // opened with the screen locked / off: no surface to make the window on yet - it comes once the activity shows.
     // SDL_PumpEvents sleeps while the app is paused, so the 5 s count only time in the foreground: a window that fails
@@ -2291,7 +2294,7 @@ void ui_window_init(void) {
         if (tries == 0) LOG("[vk] waiting for the Android window (%s)\n", SDL_GetError());
         SDL_PumpEvents();
         SDL_Delay(50);
-        window = SDL_CreateWindow("BOTWRecompAndroid", win_w, win_h, wflags);
+        window = SDL_CreateWindow(RT_PRODUCT_NAME, win_w, win_h, wflags);
     }
 #endif
     if (!window) FATAL("SDL_CreateWindow: %s\n", SDL_GetError());
@@ -2339,7 +2342,7 @@ void ui_window_init(void) {
 
 SDL_Window *ui_window(void) { return window; }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || RT_ULAN_DESKTOP
 // For the performance overlay (ui/perf_overlay.mm): the GPU and its driver, short ("Adreno (TM) 830 - Turnip").
 const char *vk_gpu_desc(void) {
     static char s[160];
@@ -2366,6 +2369,8 @@ const char *vk_driver_desc(void) {
     return s;
 }
 
+#endif
+#ifdef __ANDROID__
 // Qualcomm's own driver (not Turnip): its shader compiler crashed on the structured control flow (vulkan/exec.c)
 bool vk_driver_is_qualcomm(void) {
     static int q = -1;

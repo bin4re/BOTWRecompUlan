@@ -94,6 +94,7 @@ static void save_png(id<MTLTexture> tex, const char *path) {
 // it): beta_<n> until 1.0, then v<major>.<minor>.<patch>.
 #define LARECOMP_VERSION "alpha_0"
 
+#if !RT_ULAN_DESKTOP
 // ------------------------------------------------------------------ update check
 // The start screen asks GitHub for the project's releases once per launch (a background curl, which macOS and
 // Windows 10+ ship) and offers the best one if it outranks this build: any v1.0.0+ above every beta, betas by
@@ -110,6 +111,7 @@ static long long tag_rank(const std::string &t) {
     return -1;
 }
 
+#endif
 // "Beta 2" / "1.0.0" (with_word: "Version 1.0.0")
 static std::string tag_label(const std::string &t, bool with_word) {
     int n;
@@ -119,6 +121,7 @@ static std::string tag_label(const std::string &t, bool with_word) {
     return with_word ? "Version " + v : v;
 }
 
+#if !RT_ULAN_DESKTOP
 static std::string g_update_tag;  // a newer release's tag (g_update_lock)
 static pthread_mutex_t g_update_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -167,6 +170,7 @@ static void *update_thread(void *) {
     return NULL;
 }
 
+#endif
 // ------------------------------------------------------------------ game files
 static std::string g_root;  // extracted game: <root>/exefs, <root>/romfs
 
@@ -303,7 +307,7 @@ static void set_failure(int k) {
         "Choose the folder that holds the game files.",
         "Choose the folder that holds the game files.",
         "Make sure there's about 30 GB free and try again.",
-        "BOTWRecompAndroid runs versions 1.0.0, 1.6.0, 1.8.2 and 1.9.0 of the game.",
+        RT_PRODUCT_NAME " runs versions 1.0.0, 1.6.0, 1.8.2 and 1.9.0 of the game.",
         "Some files are missing. Choose the folder again; if it happens again, dump the game again.",
         "Try again: the build goes on where it stopped. If it keeps failing, report it on GitHub with the log."};
     if (k >= 1 && k <= 6) set_job(head[k], true, hint[k]);
@@ -1139,6 +1143,7 @@ typedef void *GpuDevice;
 #endif
 static int g_bg_w, g_bg_h;
 
+#if !RT_ULAN_DESKTOP
 // ------------------------------------------------------------------ banner (banner/README.md)
 // A picture above the version (lower right), put up or taken down without a new release: banner/banner.json in the
 // repository's main branch, read once per launch on a background thread - the start screen never waits for it, the
@@ -1310,6 +1315,7 @@ static void banner_upload(GpuDevice dev) {  // (UI thread, outside a frame) once
     if (!g_banner) g_banner_ready = false;  // (no texture: not tried again)
 }
 
+#endif
 static void load_background(GpuDevice dev) {
     if (g_bg) return;
     char artwork[1100];
@@ -1464,7 +1470,7 @@ static bool menu_tip(float s) {
         static const char *const home[] = {"Home button", "Xbox button", "PlayStation button"};  // (bind_label_family)
         static const char *const pad[] = {"Minus + Plus", "View + Menu", "Create + Options"};
         ImGui::PushTextWrapPos(0);
-        ImGui::TextUnformatted(tr("BOTWRecompAndroid has its own menu for settings and controls."));
+        ImGui::TextUnformatted(tr(RT_PRODUCT_NAME " has its own menu for settings and controls."));
         ImGui::Spacing();
         int fam = bind_label_family() % 3;
 #ifdef __ANDROID__
@@ -1673,14 +1679,14 @@ static int g_switching_to;  // (Android: the version the app is about to start a
 static double g_switch_at;
 static void switch_to_version(int v) {
     if (!rt_select_game_version(v)) {
-        set_job("Couldn't switch the game version", true, "BOTWRecompAndroid can't write to its data folder.");
+        set_job("Couldn't switch the game version", true, RT_PRODUCT_NAME " can't write to its data folder.");
         return;
     }
 #ifdef __ANDROID__
     g_switching_to = v;
     g_switch_at = ImGui::GetTime() + 0.6;
 #else
-    set_job(std::string(tr("Restart BOTWRecompAndroid to play version")) + " " + version_name(v) + ".");
+    set_job(std::string(tr("Restart " RT_PRODUCT_NAME " to play version")) + " " + version_name(v) + ".");
 #endif
 }
 
@@ -1726,7 +1732,7 @@ static void version_rows(bool busy, bool focus) {
                            tr(!set_up ? "Not set up yet: choose the folder with this version's game files below."
                                       : "Which version PLAY starts. Each one keeps its own game files, saves and settings; "
                                         "1.6.0, 1.8.2 and 1.9.0 start from a copy of 1.0.0's saves and settings. Choosing another "
-                                        "one starts BOTWRecompAndroid again with it.");
+                                        "one starts " RT_PRODUCT_NAME " again with it.");
         if (busy || g_switching_to || (!set_up && v != cur)) opt_disable_next();
         if (opt_radio(label.c_str(), v == cur, desc.c_str()) && v != cur && set_up) switch_to_version(v);
         if (focus && v == cur) ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
@@ -1920,7 +1926,7 @@ static void prelaunch_tab(float sc) {
         ImGui::PushFont(g_font_menu);
         ImGui::TextColored(ImVec4(1, 0.72f, 0.4f, 1), "%s", tr("Are you sure?"));
         ImGui::PopFont();
-        ImGui::Text(tr("This deletes BOTWRecompAndroid's copy of the game files (%.1f GB)."), gb);
+        ImGui::Text(tr("This deletes " RT_PRODUCT_NAME "'s copy of the game files (%.1f GB)."), gb);
         ImGui::TextDisabled("%s", tr("Saves and settings are kept. Your own game files aren't touched."));
         if (rt_dev_mode()) {  // (a source checkout: the files are the project's own extracted/)
             bool abs = !g_root.empty() && (g_root[0] == '/' || (g_root.size() > 1 && g_root[1] == ':'));
@@ -1930,7 +1936,7 @@ static void prelaunch_tab(float sc) {
         ImGui::Spacing();
         if (ImGui::Button(tr("Delete"), ImVec2(220 * sc, 0))) {
             bool ok = rt_remove_game_files(g_root.c_str());  // (runtime/paths.c: only what the extraction made)
-            set_job(ok ? "Game files deleted." : "Could not delete the game files (not in BOTWRecompAndroid's data folder?).", !ok);
+            set_job(ok ? "Game files deleted." : "Could not delete the game files (not in " RT_PRODUCT_NAME "'s data folder?).", !ok);
             g_files_deleted = true, gb = -1;
             ImGui::CloseCurrentPopup();
         }
@@ -2001,7 +2007,7 @@ static void prelaunch_tab(float sc) {
                                      "1.6.0, 1.8.2 and 1.9.0. Choose the folder with your own DLC's extracted romfs: the "
                                      "larger pack (01007EF00011F001, 7,094 files, about 1.4 GB) holds both; the other "
                                      "one is only the Ballad's unlock and isn't needed. The DLC isn't included with "
-                                     "BOTWRecompAndroid."));
+                                     RT_PRODUCT_NAME "."));
         ImGui::Text("%s", tr(have ? "Installed." : "Not installed."));
         if (damaged) {
             ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "%s", tr("The DLC's file is damaged or incomplete. The game runs "
@@ -2058,6 +2064,7 @@ static void prelaunch_tab(float sc) {
 extern "C" void launcher_run(const char *root) {
     g_root = root;
     g_start_screen = 1;
+#if !RT_ULAN_DESKTOP
     static bool update_checked;  // (once per launch, not again after a "Title screen" reboot)
 #ifdef __ANDROID__
     update_checked = true;  // (the PC releases: not for this app, and no curl on the phone)
@@ -2073,6 +2080,7 @@ extern "C" void launcher_run(const char *root) {
         pthread_t t;
         if (pthread_create(&t, NULL, banner_thread, NULL) == 0) pthread_detach(t);
     }
+#endif
     ui_window_init();
     SDL_Window *win = ui_window();
     g_launcher_win = win;
@@ -2231,7 +2239,9 @@ extern "C" void launcher_run(const char *root) {
             if (status.empty() && !g_switching_to && !failed) { load_background(dev); page = MAIN; }
         }
         was_busy = busy;
+#if !RT_ULAN_DESKTOP
         banner_upload(dev);
+#endif
 
 #ifdef __APPLE__
         int w, h;
@@ -2307,7 +2317,7 @@ extern "C" void launcher_run(const char *root) {
             ImGui::SetCursorPos(ImVec2(x0, 120 * s));
             ImGui::PushFont(g_font_title);
             if (page == MAIN) {  // gold to orange, shadowed (not behind the Settings / Game Files windows)
-                const char *t = "BOTWRecompAndroid";
+                const char *t = RT_PRODUCT_NAME;
                 ImVec2 p = ImGui::GetCursorScreenPos();
                 text_fx(ImGui::GetWindowDrawList(), ImGui::GetFont(), ImGui::GetFontSize(), p, IM_COL32(255, 232, 120, 255),
                         IM_COL32(255, 138, 48, 255), t, 3 * s);
@@ -2524,16 +2534,16 @@ extern "C" void launcher_run(const char *root) {
                 std::string src_d = tr("The folder with your own game folders (exefs/romfs, or exefs and a romfs.bin) of The Legend of Zelda: Breath of "
                                        "the Wild for Nintendo Switch: version 1.0.0, 1.6.0, 1.8.2 or 1.9.0 (the last two in "
                                        "Brazilian Portuguese). The version is told from the files, and each one is set up in a place of "
-                                       "its own, beside the others. The game isn't included with BOTWRecompAndroid.");
+                                       "its own, beside the others. The game isn't included with " RT_PRODUCT_NAME ".");
                 if (!src.empty()) src_d += std::string(tr("\n\nChosen: ")) + src;
                 // the step that's running / its result, under the rows and in the Set up row's explanation
                 const std::string &job_line = job;
                 bool copied = check_copied_files(g_root).empty();  // (here, the game code to build again: an app update)
-                std::string ex_d = tr(native_wanted() ? "Copies the game files BOTWRecompAndroid needs (native game code: "
+                std::string ex_d = tr(native_wanted() ? "Copies the game files " RT_PRODUCT_NAME " needs (native game code: "
                                                         "nothing to build). Your own files aren't changed."
                                       : copied ? "The game files are already here: this builds the game code from them again, as "
-                                                 "BOTWRecompAndroid needs after an update. It may take a while."
-                                               : "Copies the game files BOTWRecompAndroid needs and recompiles the game from them. "
+                                                 RT_PRODUCT_NAME " needs after an update. It may take a while."
+                                               : "Copies the game files " RT_PRODUCT_NAME " needs and recompiles the game from them. "
                                                  "This only needs to be done once and may take a while. Your own files aren't changed.");
                 if (!job.empty()) ex_d += "\n\n" + std::string(tr(job.c_str())) + (job_hint.empty() ? "" : ".\n" + std::string(tr(job_hint.c_str())));
                 if (failed && !job_detail.empty()) ex_d += "\n(" + job_detail + ")";
@@ -2610,7 +2620,7 @@ extern "C" void launcher_run(const char *root) {
                     snprintf(gb, sizeof gb, "%.1f GB", files_gb);
                     opt_section("Game files");
                     if (!g_confirm_delete) {
-                        if (opt_action("Delete game files", gb, "Frees the space BOTWRecompAndroid's copy of the game files takes. "
+                        if (opt_action("Delete game files", gb, "Frees the space " RT_PRODUCT_NAME "'s copy of the game files takes. "
                                        "Saves and settings are kept, and your own game files aren't touched: you can "
                                        "set the game files up again from them.", true))
                             g_confirm_delete = true;
@@ -2619,7 +2629,7 @@ extern "C" void launcher_run(const char *root) {
                             bool ok = rt_remove_game_files(g_root.c_str());
                             status = check_game_files(g_root);
                             if (ok) set_job("Game files deleted.");
-                            else set_job("Couldn't delete the game files", true, "They aren't in BOTWRecompAndroid's data folder, "
+                            else set_job("Couldn't delete the game files", true, "They aren't in " RT_PRODUCT_NAME "'s data folder, "
                                          "so they were left alone.");
                             if (!status.empty()) g_bg = 0;
                             g_confirm_delete = false, files_gb = -1;
@@ -2745,10 +2755,13 @@ extern "C" void launcher_run(const char *root) {
 #ifdef __ANDROID__
                 std::string ver = app_version();  // this app's versionName, not the PC version's tag
                 if (!ver.empty()) ver = tag_label(ver, true);  // "Version 0.2.0-beta", as the PC version shows its own
+#elif RT_ULAN_DESKTOP
+                std::string ver = tag_label(RT_ULAN_VERSION, true);
 #else
                 std::string ver = tag_label(LARECOMP_VERSION, true);
 #endif
                 float vs = fs * 1.4f, y = ImGui::GetWindowPos().y + ds.y - 134 * s;
+#if !RT_ULAN_DESKTOP
                 if (g_banner) {  // the banner (banner/README.md) above the version: up to a third of the width, in the
                                  // right half (clear of the menu), below the top margin, its corner on the version's
                     float bw = fminf(ds.x / 3, ds.x * 0.5f - 60 * s), bh = bw * g_banner_h / g_banner_w;
@@ -2772,8 +2785,10 @@ extern "C" void launcher_run(const char *root) {
                         if (click && link) SDL_OpenURL(g_banner_link.c_str());
                     }
                 }
+#endif
                 ImVec2 vsz = font->CalcTextSizeA(vs, FLT_MAX, 0, ver.c_str());
                 text(ImVec2(right - vsz.x, y), vs, IM_COL32(255, 255, 255, 255), ver.c_str(), false);
+#if !RT_ULAN_DESKTOP
                 pthread_mutex_lock(&g_update_lock);
                 std::string upd = g_update_tag;
                 pthread_mutex_unlock(&g_update_lock);
@@ -2798,6 +2813,7 @@ extern "C" void launcher_run(const char *root) {
                     }
                     if (click) SDL_OpenURL((RELEASE_PAGE + upd).c_str());
                 }
+#endif
             }
             ImGui::PopFont();
             }
@@ -2846,6 +2862,8 @@ extern "C" void launcher_run(const char *root) {
     ImGui::DestroyContext(ctx);
     ImGui::SetCurrentContext(prev_ctx);
     g_bg = 0;
+#if !RT_ULAN_DESKTOP
     g_banner = 0;  // (its pixels stay: uploaded again by a later start screen)
+#endif
     g_start_screen = 0;
 }

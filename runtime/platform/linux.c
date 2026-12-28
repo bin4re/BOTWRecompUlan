@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "../platform.h"
+#include "../paths.h"
 
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
@@ -380,11 +381,9 @@ bool vk_driver_is_qualcomm(void) { return false; }
 bool vk_driver_is_turnip(void) { return false; }
 bool vk_turnip_path_on(int setting) { return setting != 0; }
 int vk_between_fps(void) { return 60; }
-const char *vk_gpu_desc(void) { return "Mali-G610 MC4 - panvk (Mesa)"; }
-const char *vk_driver_desc(void) { return "panvk (Mesa 26.0.8)"; }
 double vk_display_hz(void) { return 60.0; }
 bool touch_hud_top(void) { return false; }
-const char *launcher_app_version(void) { return "0.4.4-beta (linux)"; }
+const char *launcher_app_version(void) { return RT_ULAN_VERSION; }
 
 #include <vulkan/vulkan.h>
 
