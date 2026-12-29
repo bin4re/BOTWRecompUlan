@@ -95,7 +95,7 @@ ulan compare "$work/A" "$work/B"
 
 ## 5. 分开测量提交和大型通道
 
-沿用第 2 节的 `bench` 函数。以下开关只影响本次启动。详见[第五至七轮实测](../records/2026-12-29-01-rk3588-rendering-and-quality.md)和[第八至十轮实测](../records/2026-12-29-02-rk3588-mrt-split.md)。
+沿用第 2 节的 `bench` 函数。以下开关只影响本次启动。详见[第五至七轮实测](../records/2026-12-29-01-rk3588-rendering-and-quality.md)、[第八至十轮实测](../records/2026-12-29-02-rk3588-mrt-split.md)和[第十一、十二轮实测](../records/2026-12-29-03-rk3588-compute.md)。
 
 ```sh
 bench plateau-heavy --sync-shaders --window 20 --out "$work/default" --run
@@ -108,7 +108,8 @@ bench plateau-heavy --sync-shaders --mrt-trace --out "$work/trace" --run
 
 - `--sync-shaders` 让编译中的绘制等待，适合隔离异步跳绘的影响。仍需检查窗口内的编译次数与慢帧。
 - `--mrt-split` 以绘制次数为单位。指定通道默认 1536，也可试 1280。传 0 仅关闭通道内拆分，便于复现第五至七轮的调度。`--tile off`、`--split-us 0`、`--mrt-trace` 均自动禁用拆分，与显式非零拆分值互斥。用 `--gpu-trace` 检查日志中的 `[mrt-split] frame=… draws=…`。初始化时的 `threshold` 仅表示策略选择。
-- `--first-us` 单独改变目标切换时首次提前提交的计时阈值。省略或传 0 时跟随后续阈值，默认 9000 微秒。两种路径共享每帧的提前提交次数限制。`--direct-cs` 允许符合条件的 G610 计算任务直接使用已映射的共享堆，默认关闭。
+- `--first-us` 单独改变目标切换时首次提前提交的计时阈值。省略或传 0 时跟随后续阈值。PanVK G610、1.9.0、直接瓦片读取且未启用 MRT 跟踪时默认 7000 微秒。其他正常计时路径沿用 9000 微秒。两种路径共享每帧的提前提交次数限制。
+- `--staged-cs` 强制暂存复制，`--direct-cs` 仅开启普通直读，`--fast-cs` 请求专用直读，三者互斥。上述 7000 微秒默认条件下自动请求专用直读，实际使用还要满足堆和管线条件。`--sync-shaders` 仍允许可选专用管线在后台构建。要复测第十轮策略，加 `--staged-cs --split-us 9000`，保留 1536 次绘制拆分。
 - `--gpu-trace` 使用本机 Vulkan 测试校准时间戳，统计主命令缓冲的时间跨度、覆盖区间并集和间隙。`--mrt-trace` 同时打开该选项，在每帧首个六颜色附件带深度的通道前后打点。检查 `mrt.csv` 的样本数和绘制数，确认两个版本测到同一段工作。
 - `record_ms` 是主机录制时间，`pass_ms` 是第二个标记到通道结束的 GPU 时间。`entry_marker_ms` 涵盖入口屏障附近的两个标记。标记本身会改变调度，不能把这个数当作可省掉的等待。CPU 与 GPU 部分重叠。正式帧率对照关闭两种跟踪。
 

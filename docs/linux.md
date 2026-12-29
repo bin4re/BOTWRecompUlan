@@ -73,13 +73,15 @@ cat /sys/module/udmabuf/parameters/size_limit_mb   # >= 4096
 - [四轮性能实验和实机验证](records/2026-12-28-02-rk3588-vulkan-performance.md)
 - [第五至七轮优化与画质档位实测](records/2026-12-29-01-rk3588-rendering-and-quality.md)
 - [第八至十轮实测与 G-buffer 提前提交](records/2026-12-29-02-rk3588-mrt-split.md)
+- [第十一、十二轮计算专用化、首次加载与跨区域复测](records/2026-12-29-03-rk3588-compute.md)
 - [开发者工具、回归测试与 GPU 计时](development/ulan.md)
 
 `f8335c9` 修正了压缩纹理整数视图的渲染范围。曾触发 `TILE_RANGE_FAULT` 的 262×40 纹理按 4×4 块换算后为 66×10。再次遇到 GPU 故障时请保留内核异常类型、设备驱动版本及复现位置。
 
 - `LARECOMP_ULAN_TILE=off` 恢复普通快照，`verify` 仅用于校验，会等待 GPU 读回结果。
 - Linux PanVK G610 在游戏 1.9.0 的指定 640×360 G-buffer 通道中默认尝试在第 1536 次绘制后提交。遇到闪烁或帧时回退，先用 `LARECOMP_ULAN_MRT_SPLIT=0 ./run-botw.sh` 单独关闭通道内拆分。退出后正常启动即可恢复默认行为。
-- `LARECOMP_ULAN3_SPLIT_US=0` 同时关闭通道内拆分和目标切换时的提前提交。目标切换计时阈值默认为 9000 微秒。
+- `LARECOMP_ULAN3_SPLIT_US=0` 同时关闭通道内拆分和目标切换时的提前提交。PanVK G610 在 1.9.0 的直接瓦片读取模式下默认 7000 微秒，其他正常计时路径沿用 9000 微秒。
+- `LARECOMP_ULAN_DIRECT_CS=0 LARECOMP_ULAN3_SPLIT_US=9000 ./run-botw.sh` 临时恢复第十轮计算和提交策略。仅想排查专用管线时使用 `LARECOMP_ULAN_FAST_CS=0 ./run-botw.sh`，仍允许合格的共享堆直读。无需删除缓存。
 - `LARECOMP_ULAN3=0` 关闭第三轮可选优化，`LARECOMP_ULAN_OPT=0` 关闭第一轮可选优化。
 
 ## 制作发行包
