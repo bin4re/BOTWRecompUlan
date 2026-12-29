@@ -72,12 +72,14 @@ cat /sys/module/udmabuf/parameters/size_limit_mb   # >= 4096
 - [固定场景崩溃的诊断和修复](records/2026-12-28-01-g610-tile-range-fault.md)
 - [四轮性能实验和实机验证](records/2026-12-28-02-rk3588-vulkan-performance.md)
 - [第五至七轮优化与画质档位实测](records/2026-12-29-01-rk3588-rendering-and-quality.md)
+- [第八至十轮实测与 G-buffer 提前提交](records/2026-12-29-02-rk3588-mrt-split.md)
 - [开发者工具、回归测试与 GPU 计时](development/ulan.md)
 
 `f8335c9` 修正了压缩纹理整数视图的渲染范围。曾触发 `TILE_RANGE_FAULT` 的 262×40 纹理按 4×4 块换算后为 66×10。再次遇到 GPU 故障时请保留内核异常类型、设备驱动版本及复现位置。
 
 - `LARECOMP_ULAN_TILE=off` 恢复普通快照，`verify` 仅用于校验，会等待 GPU 读回结果。
-- `LARECOMP_ULAN3_SPLIT_US=0` 关闭提前提交，默认阈值为 9000 微秒。
+- Linux PanVK G610 在游戏 1.9.0 的指定 640×360 G-buffer 通道中默认尝试在第 1536 次绘制后提交。遇到闪烁或帧时回退，先用 `LARECOMP_ULAN_MRT_SPLIT=0 ./run-botw.sh` 单独关闭通道内拆分。退出后正常启动即可恢复默认行为。
+- `LARECOMP_ULAN3_SPLIT_US=0` 同时关闭通道内拆分和目标切换时的提前提交。目标切换计时阈值默认为 9000 微秒。
 - `LARECOMP_ULAN3=0` 关闭第三轮可选优化，`LARECOMP_ULAN_OPT=0` 关闭第一轮可选优化。
 
 ## 制作发行包
