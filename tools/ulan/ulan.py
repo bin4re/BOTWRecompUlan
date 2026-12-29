@@ -128,8 +128,11 @@ def validate(run, name):
     if report["status"] != "done" or len(report["results"]) != 1:
         raise ValueError(f"incomplete run: {out}")
     r = report["results"][0]
-    if r["status"] != "ok" or r["scene"] != name:
-        raise ValueError(f"scene failed: {r.get('step')} {r.get('error')} ({out})")
+    if r["status"] != "ok":
+        reason = r.get("reason") or r.get("error") or r["status"]
+        raise ValueError(f"scene failed: {r.get('step', 'unknown')} {reason} ({out})")
+    if r["scene"] != name:
+        raise ValueError(f"expected scene {name}, got {r['scene']} ({out})")
     with (out / "frames.csv").open(newline="") as f:
         frames = [row for row in csv.DictReader(f) if row["window"] == "1"]
     if not frames or len(frames) != r["frames"] or any(row["scene"] != name for row in frames):

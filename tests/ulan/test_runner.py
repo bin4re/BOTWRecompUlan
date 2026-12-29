@@ -73,6 +73,20 @@ class TestRunner(unittest.TestCase):
         self.assertEqual(len(list(self.out.iterdir())), 2)
         self.assertEqual(ulan.inputs(self.data, False), original)
 
+    def test_scene_failure_reports_reason(self):
+        out = self.out / "test.scene.out"
+        out.mkdir()
+        result = dict(status="harness_error", scene="center", step="position")
+        for field in ("reason", "error"):
+            failed = {**result, field: "outside requested site"}
+            (out / "report.json").write_text(json.dumps(dict(status="done", results=[failed])))
+            with self.assertRaisesRegex(ValueError, "position outside requested site"):
+                ulan.validate(self.out, "center")
+        result.update(status="ok", scene="plateau")
+        (out / "report.json").write_text(json.dumps(dict(status="done", results=[result])))
+        with self.assertRaisesRegex(ValueError, "expected scene center, got plateau"):
+            ulan.validate(self.out, "center")
+
     def test_symlink_refused(self):
         try:
             (self.data / "save/link").symlink_to(self.data / "cache/sample")

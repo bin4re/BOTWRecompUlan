@@ -719,6 +719,18 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
     bool angles = cam_angles(&yaw, &pitch);
     if (angles) ey = wrap180(s->yaw - yaw), ep = s->pitch - pitch;
 
+    // A progression event can return the player to the plateau after S_ARRIVE.
+    // Recheck the requested site independently of movement relative to pos0.
+    if (state == S_WARMUP || state == S_WINDOW || state == S_MEASURED) {
+        double distance = hypot(pos[0] - s->pos[0], pos[2] - s->pos[2]);
+        if (!pi || !w || !RD8(w + W_MAIN_FIELD) || !isfinite(distance) || distance > MOVE_TOLERANCE) {
+            char why[160];
+            snprintf(why, sizeof why, "outside requested site: XZ %.2f %.2f, expected %.2f %.2f (main field %d)",
+                     pos[0], pos[2], s->pos[0], s->pos[2], w && RD8(w + W_MAIN_FIELD));
+            end_scene(NULL, false, "position", why);
+            return;
+        }
+    }
     switch (state) {
     case S_COOL: {
         if (!phase_t) phase_t = t;
@@ -812,6 +824,7 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
                 win_cap = cap;
             }
             memcpy(pos0, pos, sizeof pos0);
+            LOG("[benchmark] measurement position %.2f %.2f %.2f\n", pos[0], pos[1], pos[2]);
             set_step("window");
             read_power(&power_start);
             hz_start = vk_display_hz();
