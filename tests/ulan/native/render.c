@@ -42,6 +42,33 @@ static void test_direct_cs(void) {
     g_vk.props.limits.maxStorageBufferRange = 0;
 }
 
+static void test_feedback_guards(void) {
+    assert(!snapshots_live());
+    for (int i = 0; i < 8; ++i) {
+        snap_ok[i] = true;
+        assert(snapshots_live());
+        snap_ok[i] = false;
+    }
+    assert(!snapshots_live());
+    bool old_dirty = st.rt_dirty, old_pass = in_pass;
+    st.rt_dirty = false;
+    in_pass = true;
+    need_slot5();
+    assert(!st.rt_dirty);
+    pass_omit5 = true;
+    in_pass = false;
+    need_slot5();
+    assert(!st.rt_dirty);
+    in_pass = true;
+    need_slot5();
+    need_slot5();
+    assert(st.rt_dirty && slot5_reopened == 1);
+    st.rt_dirty = old_dirty;
+    in_pass = old_pass;
+    pass_omit5 = false;
+    slot5_reopened = 0;
+}
+
 static VkResult result;
 static VkResult VKAPI_CALL counter_error(VkDevice d, VkSemaphore sem, uint64_t *v) {
     *v = UINT64_MAX;
@@ -55,7 +82,7 @@ static VkResult VKAPI_CALL wait_mock(VkDevice d, const VkSemaphoreWaitInfo *info
 
 int main(int argc, char **argv) {
     seq_thread = 0;
-    if (argc == 1) { test_direct_cs(); return render_tests(); }
+    if (argc == 1) { test_direct_cs(); test_feedback_guards(); return render_tests(); }
     struct rlimit zero = {0, 0};
     assert(!setrlimit(RLIMIT_CORE, &zero));
     result = atoi(argv[1]);

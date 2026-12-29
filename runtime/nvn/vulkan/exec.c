@@ -97,6 +97,8 @@ static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) neve
 enum { U3_SHADER = 1, U3_UPLOAD = 2, U3_EARLY = 4 };
 static unsigned ulan3, early_us, first_us;
 static bool ulan_direct_cs;
+static bool ulan_snap, ulan_slot5, pass_omit5;
+static uint64_t snap_empty, slot5_omitted, slot5_reopened;
 static uint64_t direct_dispatches, direct_writes;
 static uint64_t early_start, early_draws, early_frame, early_count;
 static uint64_t hash_hits, hash_misses, prefix_bytes, guest_hits, update_checks, update_calls, early_total;
@@ -2065,6 +2067,9 @@ const char *renderer_stats(void) {
         if (ulan_direct_cs) LOG("[direct-cs] dispatches %llu storing %llu\n",
                                 (unsigned long long)direct_dispatches, (unsigned long long)direct_writes);
         direct_dispatches = direct_writes = 0;
+        if (ulan_snap || ulan_slot5) LOG("[feedback] empty %llu omitted %llu reopened %llu\n",
+            (unsigned long long)snap_empty, (unsigned long long)slot5_omitted, (unsigned long long)slot5_reopened);
+        snap_empty = slot5_omitted = slot5_reopened = 0;
         LOG("[r3] hashHits %llu misses %llu guestHits %llu prefixBytes %llu invalidations %llu checks %llu early %llu\n",
             (unsigned long long)hash_hits,(unsigned long long)hash_misses,(unsigned long long)guest_hits,
             (unsigned long long)prefix_bytes,(unsigned long long)update_calls,(unsigned long long)update_checks,
@@ -2261,6 +2266,10 @@ void vk_exec_init(void) {
         ulan_direct_cs = direct && !strcmp(direct, "1") && strstr(g_vk.props.deviceName, "G610") &&
                          !getenv("LARECOMP_VK_GMEM_FAST") && !getenv("LARECOMP_VK_NO_GMEM");
         LOG("[direct-cs] enabled %d\n", ulan_direct_cs);
+        const char *snap = getenv("LARECOMP_ULAN_EMPTY_SNAP");
+        const char *slot = getenv("LARECOMP_ULAN_SLOT5");
+        ulan_snap = snap && !strcmp(snap, "1");
+        ulan_slot5 = slot && !strcmp(slot, "1") && strstr(g_vk.props.deviceName, "G610") && !g_vk.dyn_render;
     }
 #endif
 #ifdef __ANDROID__
@@ -2757,7 +2766,7 @@ static bool no_chunks_now(void) {
     extern bool framepace_in_menu(void);
     return !keep && framepace_in_menu();
 }
-static void begin_pass(void) {
+static void begin_pass_for(bool feedback_pair) {
     if (in_pass && !st.rt_dirty) return;
     pipeline_dirty = true;
     vk_end_pass();
@@ -3000,6 +3009,18 @@ static void begin_pass(void) {
                 if (!armed_inplace) snapshots_invalidate_for(st.rt.color[i], "cpu-upload");
             }
         }
+    }
+    // Keep the original render area. A paired feedback draw writes 0/1/3 only.
+    // Leave the previous contents of image 5 in memory until a draw/clear needs
+    // it. Never omit a load-time clear, a CPU upload or either tile input.
+    pass_omit5 = ulan_slot5 && feedback_pair && g_game_version == 190 && !g_debug_frame && !g_gpuprof_frame &&
+                 !naliases && !wb_npass && pass_ncolor == 6 && has_d && minw == 640 && minh == 360 &&
+                 vk_tile_pass(pass_ncolor, pass_color, pass_samples) && ca[5].imageView && !(unowned_slots & 32u) &&
+                 ca[5].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && AB("slot5") != 0;
+    if (pass_omit5) {
+        ca[5].imageView = VK_NULL_HANDLE;
+        pass_color[5] = VK_FORMAT_UNDEFINED;
+        slot5_omitted++;
     }
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {minw, minh}}, .layerCount = 1,
                           .colorAttachmentCount = pass_ncolor, .pColorAttachments = ca,
@@ -3279,8 +3300,18 @@ static VkPipeline clear_pipeline(int index, int kind, uint32_t mask, bool depth,
     return p;
 }
 
+static void begin_pass(void) { begin_pass_for(false); }
+
+static void need_slot5(void) {
+    if (in_pass && pass_omit5 && !st.rt_dirty) {
+        st.rt_dirty = true;
+        slot5_reopened++;
+    }
+}
+
 static void clear(int index, int kind, const void *color, uint32_t mask, bool depth, float dval, bool stencil, uint32_t sval,
                   uint32_t smask) {
+    if (index == 5) need_slot5();
     begin_pass();
     for (int i = 0; i < nlclear; i++) {  // (done by the pass's load operations: begin_pass - each once)
         if (lclear[i].rec != g_cur_rec) continue;
@@ -4618,6 +4649,10 @@ static int g_inplace_copy = -1;  // (those targets copied instead; -1: not decid
 static uint64_t g_cur_fs_hash;
 static NvnTexture *snap_tex[8];
 static bool snap_ok[8];
+static bool snapshots_live(void) {
+    const bool empty[8] = {false};
+    return memcmp(snap_ok, empty, sizeof snap_ok) != 0;
+}
 static bool snap_fb_dirty[8];
 static const char *snap_why[8];
 static const char *snap_reason = "?";
@@ -8843,8 +8878,12 @@ static void draw_(CmdRec *r, bool indexed) {
     else resolve_feedback(pr, draw_w);
     if (tile) { pr=tile; keep=true; } // never skip an otherwise ready draw waiting for a new tile pipeline
     scene_upscale(pr, r);
+    // Resolve feedback first, as this very draw can create a snapshot. Both
+    // invalidation helpers only modify entries whose snap_ok bit is set.
+    bool live = !ulan_snap || AB("snap") == 0 || snapshots_live();
+    if (!live) snap_empty++;
     snap_reason = "draw-depthwrite";
-    if (st.rt.depth && st.ds[0] && st.ds[1]) {
+    if (live && st.rt.depth && st.ds[0] && st.ds[1]) {
         bool fb = false;
         for (int k = 0; k < nfeedback; k++) fb |= feedback_tex[k] == st.rt.depth;
         for (int k = 0; k < ninplace; k++) fb |= inplace_tex[k] == st.rt.depth;
@@ -8853,7 +8892,7 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     if (in_pass && (draw_w & pass_dup_null)) st.rt_dirty = true, prof_dirty[2]++;  // (writes a slot begin_pass left unbound)
     snap_reason = "draw-colorwrite";
-    for (int i = 0; i < st.rt.ncolor; i++) {
+    for (int i = 0; live && i < st.rt.ncolor; i++) {
         if ((draw_w >> i) & 1) {
             bool fb = false;
             for (int k = 0; k < nfeedback; k++) fb |= feedback_tex[k] == st.rt.color[i];
@@ -8866,7 +8905,9 @@ static void draw_(CmdRec *r, bool indexed) {
     if (atomic_load_explicit(&gcopy_mode, memory_order_relaxed) && (pr->vi->uses_gmem_store || pr->fi->uses_gmem_store) && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map))
         gres_premerge((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u));  // (before the pass opens)
 #endif
-    begin_pass();
+    if (draw_w & 32u) need_slot5();
+    begin_pass_for(nfeedback == 2 && draw_w == 0xb);
+    if (pass_omit5) keep = true;
     ninplace = 0;
     VkCommandBuffer cb = vk_cmd();
     if (tile) {

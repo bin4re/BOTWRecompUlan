@@ -230,6 +230,10 @@ def bench(a):
         raise ValueError("udmabuf unavailable")
     original = inputs(a.data, a.cold)
     overrides = {}
+    if a.empty_snap:
+        overrides["LARECOMP_ULAN_EMPTY_SNAP"] = "1"
+    if a.slot5:
+        overrides["LARECOMP_ULAN_SLOT5"] = "1"
     if a.mrt_trace:
         a.gpu_trace = True
         overrides["LARECOMP_ULAN_MRT_TRACE"] = "1"
@@ -324,6 +328,8 @@ def main(argv):
     q.add_argument("--workers", type=int, default=8)
     q.add_argument("--tile", choices=["off", "direct"])
     q.add_argument("--split-us", type=int)
+    q.add_argument("--empty-snap", action="store_true", help="skip invalidation scans when no snapshot is live")
+    q.add_argument("--slot5", action="store_true", help="defer attachment 5 for paired G610 feedback draws")
     q.add_argument("--direct-cs", action="store_true", help="test direct compute access on a placed G610 heap")
     q.add_argument("--sync-shaders", action="store_true", help="block on shader builds for no-skip comparisons")
     q.add_argument(
