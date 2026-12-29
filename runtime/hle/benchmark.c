@@ -90,6 +90,8 @@ static int __system_property_get(const char *name, char *value) { (void)name; (v
 #define TARGET_FPS 30
 
 bool g_benchmark;
+static bool village_walk;
+static uint64_t route_tick;
 
 typedef struct { char name[32]; float pos[3], time, yaw, pitch; int weather; } Scene;
 typedef struct { double p50, p95, p99; } Pct;
@@ -225,6 +227,7 @@ static void write_report(const char *status) {
         const Result *r = &results[i];
         fprintf(f, "{\"scene\":\"%s\",\"repeat\":%d,", scenes[r->scene].name, r->repeat);
         json_str(f, "status", r->ok ? "ok" : "harness_error", ",");
+        if (village_walk) json_str(f, "route", "village-walk-v1", ",");
         fprintf(f, "\"cooling_s\":%.3f,\"thermal_before\":%d,\"thermal_after\":%d,", r->cooling_s, r->thermal_before, r->thermal_after);
         if (!r->ok) {
             json_str(f, "step", r->step, ",");
@@ -465,6 +468,15 @@ void benchmark_init(void) {
     snprintf(old, sizeof old, "%s/frames.csv", out_dir);  // (a run before this one; it's appended to, scene by scene)
     remove(old);
     if (!parse_scenes(path, err, sizeof err)) stop_run("bad_scene_file", err);
+    const char *route = getenv("LARECOMP_ULAN_BENCH_ROUTE");
+    if (route && *route) {
+        const Scene *s = &scenes[0];
+        if (strcmp(route, "village-walk-v1") || nscenes != 1 || repeats != 1 || window_s != 38 ||
+            strcmp(s->name, route) || s->pos[0] != 1824 || s->pos[1] != 220 || s->pos[2] != 1002 ||
+            s->time != 165 || s->weather || s->yaw != 180 || s->pitch != -10)
+            stop_run("bad_scene_file", "unexpected village walk profile");
+        village_walk = true;
+    }
     {
         char a[4096], b[4096];
         if (realpath(source, a) && realpath(out_dir, b) && under(b, a)) stop_run("bad_save", "the save is inside the output folder");
@@ -723,7 +735,9 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
     // Recheck the requested site independently of movement relative to pos0.
     if (state == S_WARMUP || state == S_WINDOW || state == S_MEASURED) {
         double distance = hypot(pos[0] - s->pos[0], pos[2] - s->pos[2]);
-        if (!pi || !w || !RD8(w + W_MAIN_FIELD) || !isfinite(distance) || distance > MOVE_TOLERANCE) {
+        // Movement is allowed only after the normal start-position check.
+        double limit = village_walk && state != S_WARMUP ? 55.0 : MOVE_TOLERANCE;
+        if (!pi || !w || !RD8(w + W_MAIN_FIELD) || !isfinite(distance) || distance > limit) {
             char why[160];
             snprintf(why, sizeof why, "outside requested site: XZ %.2f %.2f, expected %.2f %.2f (main field %d)",
                      pos[0], pos[2], s->pos[0], s->pos[2], w && RD8(w + W_MAIN_FIELD));
@@ -824,6 +838,7 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
                 win_cap = cap;
             }
             memcpy(pos0, pos, sizeof pos0);
+            route_tick = 0;
             LOG("[benchmark] measurement position %.2f %.2f %.2f\n", pos[0], pos[1], pos[2]);
             set_step("window");
             read_power(&power_start);
@@ -840,6 +855,15 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
         const char *bad = event ? "an event started" : !world ? "left the world" : framepace_target() != TARGET_FPS ? "the frame rate target isn't 30" : NULL;
         if (bad) end_scene(NULL, false, "window", bad);
         else if (since >= window_s) { win_on = false; state = S_MEASURED; phase_t = t; set_step("drain"); }
+        else if (village_walk) {
+            *ly = 21000;
+            *rx = 12500;
+            if (!route_tick || t - route_tick >= 1000000000ull) {
+                route_tick = t;
+                LOG("[walk-v1] %.3f xyz %.2f %.2f %.2f camera %.2f %.2f valid %d\n",
+                    since, pos[0], pos[1], pos[2], yaw, pitch, angles);
+            }
+        }
         break;
     }
     case S_MEASURED: {
@@ -848,10 +872,12 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
         Result *r = measure();
         r->cam_err = hypot(ey, ep);
         r->moved = hypot(pos[0] - pos0[0], pos[2] - pos0[2]);
+        if (village_walk) LOG("[walk-v1] end xyz %.2f %.2f %.2f moved %.2f\n", pos[0], pos[1], pos[2], r->moved);
         double drift = fabs(RDF(time_mgr + TM_TIME) - s->time);
         if (!angles) end_scene(r, false, "check", "the camera can't be read");
-        else if (r->moved > MOVE_TOLERANCE) end_scene(r, false, "check", "Link moved in the window");
-        else if (r->cam_err > CAM_DRIFT) end_scene(r, false, "check", "the camera drifted in the window");
+        else if (village_walk && r->moved < 5.0) end_scene(r, false, "route", "walk did not advance");
+        else if (!village_walk && r->moved > MOVE_TOLERANCE) end_scene(r, false, "check", "Link moved in the window");
+        else if (!village_walk && r->cam_err > CAM_DRIFT) end_scene(r, false, "check", "the camera drifted in the window");
         else if (drift > TIME_DRIFT) end_scene(r, false, "check", "the time of day didn't hold");
         else if (!w || RD8(w + W_WEATHER) != (uint8_t)s->weather) end_scene(r, false, "check", "the weather didn't hold");
         else end_scene(r, true, "", "");

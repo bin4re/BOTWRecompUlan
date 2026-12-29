@@ -78,6 +78,8 @@ bench --scene-file "$work/custom.json" --out "$work/custom" --run
 
 固定机位在预热、测量和收尾期间持续检查主地图和目标位置。日志中的 `[benchmark] measurement position` 是窗口起点。角色的 X/Z 与目标的平面距离超过 3 个游戏单位、位置不可用或离开主地图时，窗口以 `position` 失败。落地高度可变，Y 仅供核对。仍要检查窗口内位移、镜头、时间及天气。剧情可能在加载后把角色送回台地，请使用已能正常进入目标区域的独立存档副本。旧程序缺少这项复查，地名提示不能证明实际测量位置。
 
+村内移动单独使用 `bench --village-walk --sync-shaders --out "$work/walk" --run`，窗口固定 38 秒，不在 `--all` 内。需要支持该协议的程序和已能正常进入村庄的私有副本。离线合并、实验性 `--shader-meta` 的预热与对照步骤见[真实场景测量方法](real-scenes.md)。这两个工具都不会自动更新日常缓存。
+
 ## 4. 性能对照
 
 ```sh

@@ -19,6 +19,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 SCENES = {"plateau-heavy": (105, -9), "plateau-light": (155, -7), "plateau-view": (0, 0)}
+WALK = "village-walk-v1"
 
 
 def load_scene(path):
@@ -122,7 +123,7 @@ def doctor(a):
     return int(not all(checks.values()))
 
 
-def validate(run, name):
+def validate(run, name, route=None):
     out = run / "test.scene.out"
     report = json.loads((out / "report.json").read_text())
     if report["status"] != "done" or len(report["results"]) != 1:
@@ -133,6 +134,8 @@ def validate(run, name):
         raise ValueError(f"scene failed: {r.get('step', 'unknown')} {reason} ({out})")
     if r["scene"] != name:
         raise ValueError(f"expected scene {name}, got {r['scene']} ({out})")
+    if r.get("route") != route or (route and not 5 <= r.get("moved", 0) <= 58):
+        raise ValueError(f"missing or invalid route evidence; check runtime version ({out})")
     with (out / "frames.csv").open(newline="") as f:
         frames = [row for row in csv.DictReader(f) if row["window"] == "1"]
     if not frames or len(frames) != r["frames"] or any(row["scene"] != name for row in frames):
@@ -198,7 +201,11 @@ def run_one(a, base, parent, name, profile=None):
     try:
         with (run / "start.log").open("w") as log:
             sp.run(cmd, check=True, cwd=run, stdout=log, stderr=sp.STDOUT, timeout=timeout + 20)
-        validate(run, name)
+        validate(run, name, base.get("route"))
+        if "LARECOMP_ULAN_BENCH_META" in base["overrides"]:
+            with (v / "botwrecomp.log").open(errors="replace") as log:
+                if not any(line.startswith("[vk] shader-meta (") for line in log):
+                    raise ValueError("no shader metadata statistics; check runtime version")
         if "gpu_period_ns" in meta:
             from gpu import analyze
 
@@ -213,9 +220,16 @@ def run_one(a, base, parent, name, profile=None):
 
 
 def bench(a):
-    if sum(map(bool, (a.scene, a.all, a.scene_file))) != 1:
-        raise ValueError("select a scene, --scene-file or --all")
+    if sum(map(bool, (a.scene, a.all, a.scene_file, a.village_walk))) != 1:
+        raise ValueError("select a scene, --scene-file, --village-walk or --all")
     profile = load_scene(a.scene_file) if a.scene_file else None
+    if a.village_walk:
+        if a.window not in (None, 38):
+            raise ValueError("--village-walk requires a 38-second window")
+        profile = dict(scene=WALK, pos=[1824, 220, 1002], time=165, weather=0, yaw=180, pitch=-10)
+        a.window = 38
+    elif a.window is None:
+        a.window = 17
     if os.geteuid() == 0:
         raise ValueError("run as the desktop user, not root")
     if not (1 <= a.repeat <= 30 and 5 <= a.window <= 600 and 1 <= a.workers <= 32):
@@ -233,6 +247,8 @@ def bench(a):
         raise ValueError("udmabuf unavailable")
     original = inputs(a.data, a.cold)
     overrides = {}
+    if a.village_walk:
+        overrides["LARECOMP_ULAN_BENCH_ROUTE"] = WALK
     if a.mrt_trace:
         a.gpu_trace = True
         overrides["LARECOMP_ULAN_MRT_TRACE"] = "1"
@@ -278,7 +294,11 @@ def bench(a):
         window_s=a.window,
         overrides=overrides,
     )
+    if a.shader_meta:
+        overrides["LARECOMP_ULAN_BENCH_META"] = base["binary_sha256"]
     names = list(SCENES) if a.all else [profile["scene"] if profile else a.scene]
+    if a.village_walk:
+        base["route"] = WALK
     if not a.run:
         print(
             json.dumps(dict(base, **(profile or {})), indent=2), names, "preflight only. Add --run to launch."
@@ -331,7 +351,9 @@ def main(argv):
     q.add_argument("--systemd", action="store_true", help="use the systemd user desktop session over SSH")
     q.add_argument("--out", type=Path, required=True)
     q.add_argument("--run", action="store_true", help="launch after preflight")
-    q.add_argument("--window", type=int, default=17)
+    q.add_argument("--village-walk", action="store_true", help="38-second moving route from Kakariko, not a fixed view")
+    q.add_argument("--shader-meta", action="store_true", help="experiment: reuse translation metadata for this exact Linux binary")
+    q.add_argument("--window", type=int, help="seconds (default 17, village walk 38)")
     q.add_argument("--repeat", type=int, default=1)
     q.add_argument("--workers", type=int, default=8)
     q.add_argument("--tile", choices=["off", "direct"])

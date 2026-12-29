@@ -87,6 +87,21 @@ class TestRunner(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected scene center, got plateau"):
             ulan.validate(self.out, "center")
 
+    def test_walk_requires_evidence(self):
+        out = self.out / "test.scene.out"
+        out.mkdir()
+        result = dict(status="ok", scene=ulan.WALK, frames=1, fps=18)
+        (out / "frames.csv").write_text(f"scene,window,period_ms\n{ulan.WALK},1,55.5\n")
+        for fields in ({}, dict(route=ulan.WALK, moved=0), dict(route=ulan.WALK, moved=100)):
+            (out / "report.json").write_text(json.dumps(dict(status="done", results=[{**result, **fields}])))
+            with self.assertRaisesRegex(ValueError, "route evidence"):
+                ulan.validate(self.out, ulan.WALK, ulan.WALK)
+        result.update(route=ulan.WALK, moved=20)
+        (out / "report.json").write_text(json.dumps(dict(status="done", results=[result])))
+        ulan.validate(self.out, ulan.WALK, ulan.WALK)
+        with self.assertRaisesRegex(ValueError, "route evidence"):
+            ulan.validate(self.out, ulan.WALK)
+
     def test_symlink_refused(self):
         try:
             (self.data / "save/link").symlink_to(self.data / "cache/sample")

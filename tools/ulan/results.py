@@ -11,6 +11,7 @@ from statistics import fmean
 
 REQUIRED = ("scene", "yaw", "pitch", "settings_sha256", "driver_sha256", "save_sha256", "cache_sha256")
 OPTIONAL = (
+    "route",
     "pos",
     "time",
     "weather",

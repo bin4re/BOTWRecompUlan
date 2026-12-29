@@ -50,7 +50,13 @@ typedef VkSpan CbwinSpan;
 #ifndef MW_TRANSLATOR_ID
 #define MW_TRANSLATOR_ID "unknown"
 #endif
+#if defined(__linux__) && !defined(__ANDROID__)
+// Only the isolated benchmark launcher supplies a build fingerprint on Linux.
+static const char *bench_meta_id;
+#define MW_META_BUILD_ID bench_meta_id
+#else
 #define MW_META_BUILD_ID BENCHMARK_COMMIT ":" MW_TRANSLATOR_ID
+#endif
 uint64_t renderer_present_count(void);  // (before its uses: clang 21 rejects the implicit declaration)
 #include "buffer_copy.h"
 #include "timing_trace.h"
@@ -3514,10 +3520,16 @@ static void subst_glsl(ShaderInfo *si, uint64_t addr, const char *suffix) {
 #endif
 
 // Persist Maxwell translation metadata (.smeta) beside .spv so warm restarts skip maxwell_translate and shaderc (LARECOMP_META_CACHE=0: off).
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__linux__)
 static pthread_once_t meta_cache_env_once = PTHREAD_ONCE_INIT;
 static bool meta_cache_env_on;
 static void init_meta_cache_env(void) {
+#ifndef __ANDROID__
+    extern bool g_benchmark;
+    const char *id = getenv("LARECOMP_ULAN_BENCH_META");
+    if (!g_benchmark || !id || strlen(id) != 64 || strspn(id, "0123456789abcdef") != 64) return;
+    bench_meta_id = id;
+#endif
     const char *e = getenv("LARECOMP_META_CACHE");
     meta_cache_env_on = !(e && atoi(e) == 0) &&
                         !getenv("LARECOMP_VK_NO_SPIRV_CACHE") && !getenv("LARECOMP_SAVE_MSL") &&
@@ -3530,6 +3542,9 @@ static bool meta_cache_on(void) {
 #ifdef __ANDROID__
     pthread_once(&meta_cache_env_once, init_meta_cache_env);
     return meta_cache_env_on && !maxwell_dbg_code && !maxwell_dbg_vs;
+#elif defined(__linux__)
+    pthread_once(&meta_cache_env_once, init_meta_cache_env);
+    return meta_cache_env_on && g_game_version == 190;
 #else
     return false;
 #endif
@@ -3917,6 +3932,10 @@ static void prog_fast_or_translate(void *arg) {
             p->fs_out_mask = fi->out_mask;
             p->vs_uses_vid = vs_uses_vid;
             p->fs_gather = fs_gather;
+#if defined(__linux__) && !defined(__ANDROID__)
+            // A metadata hit skips compile_program, including tile eligibility detection.
+            if (vk_tile_mode) p->tile_candidate = tile_profile(fs_spv_h);
+#endif
             compile_program_from_spirv(p, sv, nv, sf, nf, true);
             return;
         }
