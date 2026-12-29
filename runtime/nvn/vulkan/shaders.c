@@ -156,6 +156,11 @@ uint32_t *vk_glsl_to_spirv_ex(const char *src, int stage, const char *name, size
 #endif
     if (out_hash) *out_hash = h;
     bool nocache = getenv("LARECOMP_VK_NO_SPIRV_CACHE") != NULL;
+#if defined(__linux__) && !defined(__ANDROID__)
+    // Linux's legacy source key doubles as the tile profile ID and omits VK_OPT.
+    // Don't read or replace regular modules during this diagnostic override.
+    if (optimized) nocache = true;
+#endif
     uint32_t *out = nocache ? NULL : cache_load(h, nwords);
     if (!out) spirv_misses++;
     if (out) return out;

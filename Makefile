@@ -121,6 +121,13 @@ CXXFLAGS := -O2 -g -std=c++17 -I$(IMGUI) -I$(IMGUI)/backends -Iruntime -Iruntime
 
 all: $(EXE) $(if $(GEN_SRC),$(GAMELIB))
 
+ifeq ($(PLATFORM),linux)
+# Non-benchmark metadata must never fall back to the shared standalone/unknown ID.
+ULAN_META_SRC := runtime/nvn/maxwell/translate.c runtime/nvn/vulkan/exec.c runtime/nvn/vulkan/shaders.c $(RT_HDRS)
+$(B)/rt/nvn/vulkan/exec.o: $(ULAN_META_SRC) Makefile
+$(B)/rt/nvn/vulkan/exec.o: private RTFLAGS += -DULAN_META_ID='"$(shell sha256sum $(ULAN_META_SRC) | sha256sum | cut -c1-64)"'
+endif
+
 $(B)/obj/%.o: $(GEN)/%.c runtime/cpu.h
 	@mkdir -p $(dir $@)
 	@$(CC) $(GENFLAGS) -c $< -o $@

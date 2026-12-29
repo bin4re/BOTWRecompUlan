@@ -73,6 +73,14 @@ class TestRunner(unittest.TestCase):
         self.assertEqual(len(list(self.out.iterdir())), 2)
         self.assertEqual(ulan.inputs(self.data, False), original)
 
+    def test_daily_meta_requires_sync(self):
+        args = ["bench", "--village-walk", "--data", str(self.data), "--out", str(self.out), "--daily-meta"]
+        with self.assertRaisesRegex(ValueError, "requires --sync-shaders"):
+            ulan.main(args)
+        with patch("sys.stderr"), self.assertRaises(SystemExit) as error:
+            ulan.main(args + ["--sync-shaders", "--shader-meta"])
+        self.assertEqual(error.exception.code, 2)
+
     def test_scene_failure_reports_reason(self):
         out = self.out / "test.scene.out"
         out.mkdir()

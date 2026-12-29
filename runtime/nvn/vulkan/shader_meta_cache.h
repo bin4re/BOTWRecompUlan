@@ -276,15 +276,25 @@ static inline bool mw_meta_store(const char *dir, uint64_t h1, uint64_t h2, int 
     }
     hdr.payload_hash = mw_meta_payload_hash(&hdr, tex, hdr.ntex);
 
-    static _Atomic uint64_t tmp_seq;
-    uint64_t seq = atomic_fetch_add_explicit(&tmp_seq, 1, memory_order_relaxed);
     char path[256], tmp[288];
     int pn = snprintf(path, sizeof path, "%s/%016llx.smeta", dir, (unsigned long long)h1);
     if (pn < 0 || (size_t)pn >= sizeof path) return false;
+#if defined(__linux__) && !defined(__ANDROID__) && defined(_GNU_SOURCE)
+    // Independent game processes can populate the same key concurrently.
+    int tn = snprintf(tmp, sizeof tmp, "%s.XXXXXX", path);
+    if (tn < 0 || (size_t)tn >= sizeof tmp) return false;
+    int fd = mkstemp(tmp);
+    if (fd < 0) return false;
+    FILE *f = fdopen(fd, "wb");
+    if (!f) { close(fd); remove(tmp); return false; }
+#else
+    static _Atomic uint64_t tmp_seq;
+    uint64_t seq = atomic_fetch_add_explicit(&tmp_seq, 1, memory_order_relaxed);
     int tn = snprintf(tmp, sizeof tmp, "%s.%llx", path, (unsigned long long)seq);
     if (tn < 0 || (size_t)tn >= sizeof tmp) return false;
     FILE *f = fopen(tmp, "wb");
     if (!f) return false;
+#endif
     bool ok = fwrite(&hdr, sizeof hdr, 1, f) == 1 &&
               (!hdr.ntex || fwrite(tex, sizeof(MwMetaTex), hdr.ntex, f) == hdr.ntex);
     if (fflush(f) != 0) ok = false;

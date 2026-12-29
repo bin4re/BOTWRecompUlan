@@ -202,7 +202,7 @@ def run_one(a, base, parent, name, profile=None):
         with (run / "start.log").open("w") as log:
             sp.run(cmd, check=True, cwd=run, stdout=log, stderr=sp.STDOUT, timeout=timeout + 20)
         validate(run, name, base.get("route"))
-        if "LARECOMP_ULAN_BENCH_META" in base["overrides"]:
+        if {"LARECOMP_ULAN_BENCH_META", "LARECOMP_ULAN_META"}.intersection(base["overrides"]):
             with (v / "botwrecomp.log").open(errors="replace") as log:
                 if not any(line.startswith("[vk] shader-meta (") for line in log):
                     raise ValueError("no shader metadata statistics; check runtime version")
@@ -222,6 +222,8 @@ def run_one(a, base, parent, name, profile=None):
 def bench(a):
     if sum(map(bool, (a.scene, a.all, a.scene_file, a.village_walk))) != 1:
         raise ValueError("select a scene, --scene-file, --village-walk or --all")
+    if a.daily_meta and not a.sync_shaders:
+        raise ValueError("--daily-meta requires --sync-shaders")
     profile = load_scene(a.scene_file) if a.scene_file else None
     if a.village_walk:
         if a.window not in (None, 38):
@@ -296,6 +298,8 @@ def bench(a):
     )
     if a.shader_meta:
         overrides["LARECOMP_ULAN_BENCH_META"] = base["binary_sha256"]
+    if a.daily_meta:
+        overrides["LARECOMP_ULAN_META"] = "1"
     names = list(SCENES) if a.all else [profile["scene"] if profile else a.scene]
     if a.village_walk:
         base["route"] = WALK
@@ -352,7 +356,9 @@ def main(argv):
     q.add_argument("--out", type=Path, required=True)
     q.add_argument("--run", action="store_true", help="launch after preflight")
     q.add_argument("--village-walk", action="store_true", help="38-second moving route from Kakariko, not a fixed view")
-    q.add_argument("--shader-meta", action="store_true", help="experiment: reuse translation metadata for this exact Linux binary")
+    reuse = q.add_mutually_exclusive_group()
+    reuse.add_argument("--shader-meta", action="store_true", help="reuse metadata for this exact Linux benchmark binary")
+    reuse.add_argument("--daily-meta", action="store_true", help="test the opt-in Linux desktop translation cache (requires --sync-shaders)")
     q.add_argument("--window", type=int, help="seconds (default 17, village walk 38)")
     q.add_argument("--repeat", type=int, default=1)
     q.add_argument("--workers", type=int, default=8)
