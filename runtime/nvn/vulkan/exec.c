@@ -90,6 +90,8 @@ static uint64_t prof_dsw, prof_cbuf, prof_set_hits, prof_set_miss;  // (sets: dr
 static uint64_t prof_exec, prof_draw, prof_sets, prof_vtx, prof_submit, prof_pre, prof_key, prof_dyn, prof_tex, prof_up, prof_gpu;
 static VkQueryPool prof_qp;
 static bool trace_ticks;
+static bool trace_mrt;
+static uint64_t mrt_frame;
 static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) never reset: hitch log
 // Linux Mali: byte-checked fragment hashes, submission-local range cache, early queue work.
 enum { U3_SHADER = 1, U3_UPLOAD = 2, U3_EARLY = 4 };
@@ -147,12 +149,21 @@ typedef struct {
     VkCommandBuffer main, upload;
     VkCommandPool cpool;  // (their own pool, reset whole when the slot is reused - begin_cb)
     bool main_begun, upload_begun, ts;  // ts: GPU timestamps written (profiling)
+    bool mrt_open, mrt_done;
+    uint64_t mrt_draws, mrt_ns;
     uint64_t seq;
     VkDescriptorPool pools[16];
     int npools, cur_pool;
 } Sub;
 static Sub subs[SUBS];
 static int cur_sub;
+// First six-colour depth pass per frame. Keep the two ordinary timestamp
+// slots unchanged. ALL_COMMANDS samples can drain earlier work and perturb
+// the barrier being measured, so these extra markers are opt-in.
+static uint32_t mrt_base(void) { return SUBS * 2 + (uint32_t)cur_sub * 3; }
+static void mrt_mark(VkCommandBuffer cb, unsigned offset) {
+    vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, prof_qp, mrt_base() + offset);
+}
 static void ss_forget(void);
 static uint64_t submit_seq;  // last submitted
 #ifdef __ANDROID__
@@ -945,6 +956,14 @@ static Sub *sub(void) {
                 if (prof && t[1] > t[0]) prof_gpu += (uint64_t)((double)(t[1] - t[0]) * g_vk.props.limits.timestampPeriod);
             }
             s->ts = false;
+        }
+        if (s->mrt_done) {
+            uint64_t t[3];
+            if (vkGetQueryPoolResults(g_vk.dev, prof_qp, mrt_base(), 3, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+                LOG("[gpu-mrt] %llu %llu %llu %llu %llu %llu\n", (unsigned long long)s->seq,
+                    (unsigned long long)s->mrt_draws, (unsigned long long)s->mrt_ns,
+                    (unsigned long long)t[0], (unsigned long long)t[1], (unsigned long long)t[2]);
+            s->mrt_done = false;
         }
         for (int i = 0; i < s->npools; i++) vkResetDescriptorPool(g_vk.dev, s->pools[i], 0);
         if (s->cpool) vkResetCommandPool(g_vk.dev, s->cpool, 0);
@@ -2191,6 +2210,8 @@ void vk_exec_init(void) {
     prof = getenv("LARECOMP_VK_PROF") != NULL;
 #if defined(__linux__) && !defined(__ANDROID__)
     trace_ticks = getenv("LARECOMP_ULAN_GPU_TRACE") && g_vk.props.limits.timestampComputeAndGraphics;
+    trace_mrt = trace_ticks && getenv("LARECOMP_ULAN_MRT_TRACE");
+    mrt_frame = UINT64_MAX;
     if (g_vk.props.vendorID == 0x13B5) {
         // Auto only on the tested PanVK family. LARECOMP_ULAN_TILE=off keeps the
         // original snapshot path. "verify" compares both reads and stalls for readback.
@@ -2258,7 +2279,8 @@ void vk_exec_init(void) {
 #endif
     if (prof || trace_ticks) {
         prof_up_ns = 0;
-        VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = SUBS * 2};
+        VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP,
+                                    .queryCount = SUBS * (trace_mrt ? 5 : 2)};
         if (vkCreateQueryPool(g_vk.dev, &qi, NULL, &prof_qp) != VK_SUCCESS) prof_qp = VK_NULL_HANDLE;
     }
     st_defaults();
@@ -2647,6 +2669,14 @@ static void vk_end_pass_at(int line) {
     if (!in_pass) return;
     if (prof && line < 4096) prof_end_line[line]++;
     vk_end_rendering(vk_cmd());
+    if (trace_mrt && subs[cur_sub].mrt_open) {
+        Sub *s = &subs[cur_sub];
+        mrt_mark(s->main, 2);
+        s->mrt_ns = plat_now_ns() - s->mrt_ns;
+        s->mrt_draws = cum_draws - s->mrt_draws;
+        s->mrt_open = false;
+        s->mrt_done = true;
+    }
     in_pass = false;
     {   extern TexBackend *g_dump_sampled;
         if (g_dump_sampled) { TexBackend *db = g_dump_sampled; g_dump_sampled = NULL; dump_layers_raw(db); }
@@ -2771,7 +2801,18 @@ static void begin_pass(void) {
     static int no_barrier = -1;  // (LARECOMP_VK_NO_PASS_BARRIER=1: none - unsafe, a measurement of what it costs)
     if (no_barrier < 0) no_barrier = getenv("LARECOMP_VK_NO_PASS_BARRIER") != NULL;
     extern int vk_ab(const char *what);
+    if (trace_mrt && prof_qp && st.rt.ncolor == 6 && st.rt.depth && mrt_frame != renderer_present_count() &&
+        !subs[cur_sub].mrt_done) {
+        Sub *s = &subs[cur_sub];
+        mrt_frame = renderer_present_count();
+        s->mrt_open = true;
+        s->mrt_draws = cum_draws;
+        s->mrt_ns = plat_now_ns();
+        vkCmdResetQueryPool(cb, prof_qp, mrt_base(), 3);
+        mrt_mark(cb, 0);
+    }
     if (!no_barrier && AB("nobarrier") != 1) vk_full_barrier(cb);  // passes, copies and dispatches see each other's results
+    if (trace_mrt && subs[cur_sub].mrt_open) mrt_mark(cb, 1);
     {
         NvnTexture *t0n = st.rt.ncolor ? st.rt.color[0] : NULL;
         dl_note("pass %d color %ux%u fmt %#x depth %p", st.rt.ncolor, t0n ? t0n->width : 0, t0n ? t0n->height : 0, t0n ? t0n->format : 0,

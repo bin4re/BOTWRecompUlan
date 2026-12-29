@@ -199,7 +199,7 @@ def run_one(a, base, parent, name, profile=None):
         if "gpu_period_ns" in meta:
             from gpu import analyze
 
-            meta["gpu_trace"] = analyze(run, meta["gpu_period_ns"])
+            meta["gpu_trace"] = analyze(run, meta["gpu_period_ns"], mrt=a.mrt_trace)
             print("GPU diagnostic (estimated, main command buffers):", meta["gpu_trace"], flush=True)
         meta["status"] = "ok"
     finally:
@@ -230,6 +230,9 @@ def bench(a):
         raise ValueError("udmabuf unavailable")
     original = inputs(a.data, a.cold)
     overrides = {}
+    if a.mrt_trace:
+        a.gpu_trace = True
+        overrides["LARECOMP_ULAN_MRT_TRACE"] = "1"
     if a.direct_cs:
         overrides["LARECOMP_ULAN_DIRECT_CS"] = "1"
     if a.sync_shaders:
@@ -323,7 +326,14 @@ def main(argv):
     q.add_argument("--split-us", type=int)
     q.add_argument("--direct-cs", action="store_true", help="test direct compute access on a placed G610 heap")
     q.add_argument("--sync-shaders", action="store_true", help="block on shader builds for no-skip comparisons")
-    q.add_argument("--gpu-trace", action="store_true", help="calibrate and log main command timestamps (diagnostic runs only)")
+    q.add_argument(
+        "--gpu-trace", action="store_true", help="calibrate and log main command timestamps (diagnostic runs only)"
+    )
+    q.add_argument(
+        "--mrt-trace",
+        action="store_true",
+        help="include first six-color depth pass and entry barrier markers (implies --gpu-trace, perturbs scheduling)",
+    )
     q.add_argument("--first-us", type=int, help="first submission threshold in microseconds (0 follows --split-us)")
     args = p.parse_args(argv)
     return args.action(args)
