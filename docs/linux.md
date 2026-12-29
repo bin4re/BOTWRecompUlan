@@ -74,6 +74,7 @@ cat /sys/module/udmabuf/parameters/size_limit_mb   # >= 4096
 - [第五至七轮优化与画质档位实测](records/2026-12-29-01-rk3588-rendering-and-quality.md)
 - [第八至十轮实测与 G-buffer 提前提交](records/2026-12-29-02-rk3588-mrt-split.md)
 - [第十一、十二轮计算专用化、首次加载与跨区域复测](records/2026-12-29-03-rk3588-compute.md)
+- [第十三轮首批提交、历史颜色和村中心实测](records/2026-12-29-04-rk3588-scene.md)
 - [开发者工具、回归测试与 GPU 计时](development/ulan.md)
 
 `f8335c9` 修正了压缩纹理整数视图的渲染范围。曾触发 `TILE_RANGE_FAULT` 的 262×40 纹理按 4×4 块换算后为 66×10。再次遇到 GPU 故障时请保留内核异常类型、设备驱动版本及复现位置。

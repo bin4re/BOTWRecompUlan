@@ -97,6 +97,7 @@ cp -i build/botwgame.so build/botwgame.so.id v190/extracted/
 - [第五至七轮优化与画质档位实测](docs/records/2026-12-29-01-rk3588-rendering-and-quality.md)
 - [第八至十轮实测与 G-buffer 提前提交](docs/records/2026-12-29-02-rk3588-mrt-split.md)
 - [第十一、十二轮计算专用化、首次加载与跨区域复测](docs/records/2026-12-29-03-rk3588-compute.md)
+- [第十三轮首批提交、历史颜色和村中心实测](docs/records/2026-12-29-04-rk3588-scene.md)
 - [幽兰本开发者工具与固定机位基准](docs/development/ulan.md)
 
 ## 上游与许可
