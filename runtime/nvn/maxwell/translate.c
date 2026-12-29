@@ -2921,12 +2921,18 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
                    "uint lo = 0u, hi = gmap[%d].x; while (lo < hi) { uint m = (lo + hi) >> 1; "
                    "if (gmap[m].x <= g) lo = m + 1u; else hi = m; } if (lo == 0u) return 0xFFFFFFFFu; uvec4 e = gmap[lo - 1u]; "
                    "o = g - e.x; if (o >= e.y) return 0xFFFFFFFFu; gc_ = e.xyz; return e.z + (o >> 2); }\n", GMAP_MAX);
-        } else  // (the entry last found first, as above: a single-invocation loop storing word by word searched the
-                // table for every word - TOTK's list clears, 1.5 ms of the GPU's frame)
-        sp(&s, "uvec3 gc_ = uvec3(0u, 0u, 0u);\n"
-               "uint gfind(uint g) { uint o = g - gc_.x; if (o < gc_.y) return gc_.z + (o >> 2); "
-               "uint n = gmap[%d].x; for (uint i = 0u; i < n; i++) { uvec4 e = gmap[i]; o = g - e.x; "
-               "if (g >= e.x && o < e.y) { gc_ = e.xyz; return e.z + (o >> 2); } } return 0xFFFFFFFFu; }\n", GMAP_MAX);
+        } else {
+            // Workgroup dimensions occupy IDs 0..2. An empty table always misses.
+            // Preserve the original 'ok' bounds checks and all heap load/store expressions.
+            bool spec = stage == STAGE_COMPUTE && key && key->specialize_gmap && !GMISS_ON(stage);
+            if (spec) sp(&s, "layout(constant_id = 3) const bool emptyGMap = false;\n");
+            // Cache the last hit for word-by-word loops.
+            sp(&s, "uvec3 gc_ = uvec3(0u, 0u, 0u);\n"
+                   "uint gfind(uint g) { %suint o = g - gc_.x; if (o < gc_.y) return gc_.z + (o >> 2); "
+                   "uint n = gmap[%d].x; for (uint i = 0u; i < n; i++) { uvec4 e = gmap[i]; o = g - e.x; "
+                   "if (g >= e.x && o < e.y) { gc_ = e.xyz; return e.z + (o >> 2); } } return 0xFFFFFFFFu; }\n",
+                   spec ? "if (emptyGMap) return 0xFFFFFFFFu; " : "", GMAP_MAX);
+        }
         if (GMISS_ON(stage)) {
             sp(&s, "layout(std430, set = %d, binding = %d) buffer GMiss { uint w[]; } gmiss_;\n", set, GMISS_BUFFER_INDEX);
             sp(&s, "uint gmiss(%s ga) { uint k = atomicAdd(gmiss_.w[0], 1u); if (k < 64u) gmiss_.w[1u + k] = uint(ga); "

@@ -102,6 +102,8 @@ static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) neve
 enum { U3_SHADER = 1, U3_UPLOAD = 2, U3_EARLY = 4 };
 static unsigned ulan3, early_us, first_us;
 static bool ulan_direct_cs;
+static bool ulan_fast_cs;
+static uint64_t fast_dispatches;
 static uint64_t direct_dispatches, direct_writes;
 static uint64_t early_start, early_draws, early_frame, early_count;
 static uint64_t hash_hits, hash_misses, prefix_bytes, guest_hits, update_checks, update_calls, early_total;
@@ -1816,16 +1818,7 @@ static void run_job_ex(void (*fn)(void *), void *arg, bool urgent) {
     enqueue_job_ex(&jobs_lock, &jobs_cond, &jobs_head, &jobs_tail, fn, arg, urgent);
 }
 
-static bool enqueue_job(void (*fn)(void *), void *arg, bool idle_only) {
-    if (sync_shaders() || g_inline_steal) {
-        if (idle_only) return false;
-        fn(arg);
-        return true;
-    }
-    if (!idle_only) {
-        run_job_ex(fn, arg, false);
-        return true;
-    }
+static bool enqueue_idle_job(void (*fn)(void *), void *arg) {
     pthread_once(&workers_once, start_workers);
     Job *j = malloc(sizeof *j);
     if (!j) return false;
@@ -1840,6 +1833,12 @@ static bool enqueue_job(void (*fn)(void *), void *arg, bool idle_only) {
     jobs_tail = j;
     pthread_cond_signal(&jobs_cond);
     pthread_mutex_unlock(&jobs_lock);
+    return true;
+}
+
+static bool enqueue_job(void (*fn)(void *), void *arg, bool idle_only) {
+    if (idle_only) return !sync_shaders() && !g_inline_steal && enqueue_idle_job(fn, arg);
+    run_job_ex(fn, arg, false);
     return true;
 }
 
@@ -2067,8 +2066,10 @@ const char *renderer_stats(void) {
         stat_paired = stat_reused = stat_allocated = 0;
     }
     if (getenv("LARECOMP_LOG_CBUF_BYTES")) {
-        if (ulan_direct_cs) LOG("[direct-cs] dispatches %llu storing %llu\n",
-                                (unsigned long long)direct_dispatches, (unsigned long long)direct_writes);
+        if (ulan_direct_cs) LOG("[direct-cs] dispatches %llu storing %llu specialized %llu\n",
+                                (unsigned long long)direct_dispatches, (unsigned long long)direct_writes,
+                                (unsigned long long)fast_dispatches);
+        fast_dispatches = 0;
         direct_dispatches = direct_writes = 0;
         LOG("[r3] hashHits %llu misses %llu guestHits %llu prefixBytes %llu invalidations %llu checks %llu early %llu\n",
             (unsigned long long)hash_hits,(unsigned long long)hash_misses,(unsigned long long)guest_hits,
@@ -2218,6 +2219,10 @@ static unsigned mrt_split_threshold(const char *value, bool panvk, unsigned tile
     if (!value || !strcmp(value, "1536")) return 1536;
     return !strcmp(value, "1280") ? 1280 : 0;
 }
+
+static bool tuned_defaults(bool panvk_g610, unsigned version, unsigned tile_mode, bool tracing_pass) {
+    return panvk_g610 && version == 190 && tile_mode == 2 && !tracing_pass;
+}
 #endif
 
 void vk_exec_init(void) {
@@ -2269,7 +2274,8 @@ void vk_exec_init(void) {
         LOG("[vk] Ulan runtime mask %u (paired barriers 1, binding plans 2, descriptor reuse 4)\n", ulan_opt);
         const char *u3 = getenv("LARECOMP_ULAN3"), *split = getenv("LARECOMP_ULAN3_SPLIT_US");
         ulan3 = u3 ? strtoul(u3, NULL, 0) & 7u : 7u;
-        early_us = (ulan3 & U3_EARLY) ? (split ? strtoul(split, NULL, 0) : 9000) : 0;
+        bool tuned = tuned_defaults(panvk, g_game_version, vk_tile_mode, trace_mrt);
+        early_us = (ulan3 & U3_EARLY) ? (split ? strtoul(split, NULL, 0) : tuned ? 7000 : 9000) : 0;
         if (vk_tile_mode == 1) early_us = 0;
         const char *first = getenv("LARECOMP_ULAN_FIRST_US");
         unsigned long lead = first ? strtoul(first, NULL, 10) : 0;
@@ -2278,9 +2284,11 @@ void vk_exec_init(void) {
         LOG("[mrt-split] threshold=%u\n", mrt_split_draw);
         LOG("[r3] mask %u early_us %u first_us %u\n", ulan3, early_us, first_us);
         const char *direct = getenv("LARECOMP_ULAN_DIRECT_CS");
-        ulan_direct_cs = direct && !strcmp(direct, "1") && strstr(g_vk.props.deviceName, "G610") &&
+        ulan_direct_cs = (direct ? !strcmp(direct, "1") : tuned) && strstr(g_vk.props.deviceName, "G610") &&
                          !getenv("LARECOMP_VK_GMEM_FAST") && !getenv("LARECOMP_VK_NO_GMEM");
-        LOG("[direct-cs] enabled %d\n", ulan_direct_cs);
+        const char *fast = getenv("LARECOMP_ULAN_FAST_CS");
+        ulan_fast_cs = ulan_direct_cs && panvk && (fast ? !strcmp(fast, "1") : tuned && !direct);
+        LOG("[direct-cs] enabled %d specialize %d\n", ulan_direct_cs, ulan_fast_cs);
     }
 #endif
 #ifdef __ANDROID__
@@ -8083,7 +8091,56 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
 }
 
 // ================================================================== compute
-typedef struct { Prog p; ShaderInfo *si; VkPipeline pipe; uint32_t local[3]; uint64_t code_addr; } CsProg;
+typedef struct {
+    Prog p;
+    ShaderInfo *si;
+    VkPipeline pipe;
+    _Atomic(VkPipeline) direct;
+    char *direct_source;
+    bool direct_queued;  // render thread owns this flag, worker owns source after enqueue
+    uint32_t local[3];
+    uint64_t code_addr;
+} CsProg;
+
+#if defined(__linux__) && !defined(__ANDROID__)
+static VkPipeline compute_pipeline(const CsProg *cp, bool direct) {
+    VkPipeline fast = direct ? atomic_load_explicit(&cp->direct, memory_order_acquire) : VK_NULL_HANDLE;
+    if (!fast) return cp->pipe;
+    fast_dispatches++;
+    return fast;
+}
+
+// Optional work only. The table-based pipeline is already usable, even in a
+// synchronous benchmark. vk_exec_reset drains this queue before freeing cp.
+static void build_direct_cs(void *arg) {
+    CsProg *cp = arg;
+    BENCH_BUILD();
+    size_t n = 0;
+    uint32_t *spv = atomic_load(&jobs_abort) ? NULL : vk_glsl_to_spirv(cp->direct_source, STAGE_COMPUTE, "cs", &n);
+    free(cp->direct_source);
+    cp->direct_source = NULL;
+    if (!spv) return;
+    VkShaderModule module = vk_module(spv, n);
+    free(spv);
+    if (!module) return;
+    VkSpecializationMapEntry entries[] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, sizeof(VkBool32)}};
+    uint32_t values[] = {cp->local[0], cp->local[1], cp->local[2], VK_TRUE};
+    VkSpecializationInfo spec = {4, entries, sizeof values, values};
+    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                  .module = module, .pName = "main", .pSpecializationInfo = &spec}, .layout = cp->p.layout};
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkResult result = vkCreateComputePipelines(g_vk.dev, g_vk.pcache, 1, &ci, NULL, &pipeline);
+    vkDestroyShaderModule(g_vk.dev, module, NULL);
+    atomic_fetch_add(&stat_compiles, 1);
+    if (result != VK_SUCCESS) {
+        LOG("[direct-cs] specialization failed (%d), using regular pipeline\n", result);
+        return;
+    }
+    atomic_fetch_add(&live_cpipes, 1);
+    atomic_store_explicit(&cp->direct, pipeline, memory_order_release);
+}
+#endif
 
 static void build_compute(void *arg) {
     CsProg *cp = arg;
@@ -8132,6 +8189,11 @@ static void build_compute(void *arg) {
 }
 
 static void cs_free(CsProg *cp) {
+    free(cp->direct_source);
+    if (cp->direct) {
+        vkDestroyPipeline(g_vk.dev, cp->direct, NULL);
+        atomic_fetch_sub(&live_cpipes, 1);
+    }
     if (cp->pipe) {
         long long mg0 = vk_mnow();
         vkDestroyPipeline(g_vk.dev, cp->pipe, NULL);
@@ -8155,6 +8217,7 @@ static CsProg *compute_program(NvnProgram *np, const ShaderKey *slk) {
     VkObjectEntry *entry = vk_object_slot(&compute_cache, key);
     if (entry->object) return entry->object;
     CsProg *cp = calloc(1, sizeof *cp);
+    atomic_init(&cp->direct, VK_NULL_HANDLE);
     cp->code_addr = ss->code_addr;
     entry->object = cp;
     pthread_mutex_lock(&translate_lock);  // (the translator's globals too: the translator thread sets them for graphics)
@@ -8190,6 +8253,16 @@ static CsProg *compute_program(NvnProgram *np, const ShaderKey *slk) {
     }
 #endif
     cp->si = maxwell_translate((const uint8_t *)(uintptr_t)ss->code_addr, ss->const_offset ? ss->const_offset : 0x10000, STAGE_COMPUTE, &k);
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (ulan_fast_cs && cp->si->msl && cp->si->uses_gmem_map) {
+        k.specialize_gmap = true;
+        ShaderInfo *variant = maxwell_translate((const uint8_t *)(uintptr_t)ss->code_addr,
+            ss->const_offset ? ss->const_offset : 0x10000, STAGE_COMPUTE, &k);
+        cp->direct_source = variant->msl;
+        variant->msl = NULL;
+        maxwell_free(variant);
+    }
+#endif
     pthread_mutex_unlock(&translate_lock);
     cp->p.vi = cp->si;
     if (!cp->si->msl) {
@@ -8324,6 +8397,8 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     }
 #if defined(__linux__) && !defined(__ANDROID__)
     bool direct_cs = cp->si->uses_gmem_map && prepare_direct_cs();
+    if (direct_cs && !cp->direct_queued && cp->direct_source)
+        cp->direct_queued = enqueue_idle_job(build_direct_cs, cp);
     if (!direct_cs && cp->si->uses_gmem_map) gfast_prepare(cb);
 #elif defined(__ANDROID__)
     if (atomic_load_explicit(&gcopy_mode, memory_order_relaxed) && cp->si->uses_gmem_map) gcopy_prepare(1u << 5, cp->si->uses_gmem_store);
@@ -8332,7 +8407,11 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     if (cp->si->uses_gmem_map) gfast_prepare(cb);
 #endif
     VkDescriptorSet ds = stage_set(&cp->p, cp->p.set_layout[0], 0, 5, cp->si, NULL, NULL, gx, gy, gz, NULL, NULL, NULL);
+#if defined(__linux__) && !defined(__ANDROID__)
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, compute_pipeline(cp, direct_cs));
+#else
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->pipe);
+#endif
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, 0, 1, &ds, 0, NULL);
     vkCmdDispatch(cb, gx, gy, gz);
 #if defined(__linux__) && !defined(__ANDROID__)

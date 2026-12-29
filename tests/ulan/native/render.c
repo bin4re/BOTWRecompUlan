@@ -10,6 +10,18 @@ bool widescreen_world_play(void) { return false; }
 bool framepace_in_event(void) { return false; }
 
 static void test_direct_cs(void) {
+    assert(tuned_defaults(true, 190, 2, false));
+    assert(!tuned_defaults(false, 190, 2, false));
+    assert(!tuned_defaults(true, 180, 2, false));
+    assert(!tuned_defaults(true, 190, 0, false));
+    assert(!tuned_defaults(true, 190, 1, false));
+    assert(!tuned_defaults(true, 190, 2, true));
+    CsProg cp = {.pipe = (VkPipeline)(uintptr_t)1};
+    assert(compute_pipeline(&cp, true) == cp.pipe);
+    cp.direct = (VkPipeline)(uintptr_t)2;
+    assert(compute_pipeline(&cp, false) == cp.pipe && !fast_dispatches);
+    assert(compute_pipeline(&cp, true) == cp.direct && fast_dispatches == 1);
+    fast_dispatches = 0;
     g_vk.props.limits.maxStorageBufferRange = 4096;
     gmem_buf = (VkBuffer)(uintptr_t)1;
     gmem_placed = true;

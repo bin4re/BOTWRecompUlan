@@ -233,8 +233,12 @@ def bench(a):
     if a.mrt_trace:
         a.gpu_trace = True
         overrides["LARECOMP_ULAN_MRT_TRACE"] = "1"
-    if a.direct_cs:
+    if a.direct_cs or a.fast_cs:
         overrides["LARECOMP_ULAN_DIRECT_CS"] = "1"
+    if a.fast_cs:
+        overrides["LARECOMP_ULAN_FAST_CS"] = "1"
+    if a.staged_cs:
+        overrides["LARECOMP_ULAN_DIRECT_CS"] = "0"
     if a.sync_shaders:
         overrides["LARECOMP_SYNC_SHADERS"] = "1"
     if a.gpu_trace:
@@ -250,7 +254,8 @@ def bench(a):
             raise ValueError("split-us out of range")
         overrides["LARECOMP_ULAN3_SPLIT_US"] = str(a.split_us)
     if a.first_us is not None:
-        if not 0 <= a.first_us <= (9000 if a.split_us is None else a.split_us):
+        default_us = 9000 if a.tile == "off" or a.mrt_trace else 7000
+        if not 0 <= a.first_us <= (default_us if a.split_us is None else a.split_us):
             raise ValueError("first-us must be between zero and split-us")
         overrides["LARECOMP_ULAN_FIRST_US"] = str(a.first_us)
     base = dict(
@@ -332,7 +337,10 @@ def main(argv):
         "--mrt-split", type=int, choices=[0, 1280, 1536],
         help="G-buffer draws before first submission on PanVK G610 (default 1536, 0 disables the in-pass split)",
     )
-    q.add_argument("--direct-cs", action="store_true", help="test direct compute access on a placed G610 heap")
+    cs = q.add_mutually_exclusive_group()
+    cs.add_argument("--direct-cs", action="store_true", help="use direct compute without specialization")
+    cs.add_argument("--fast-cs", action="store_true", help="specialize direct compute on PanVK G610 (auto on 1.9.0)")
+    cs.add_argument("--staged-cs", action="store_true", help="restore staging copies (use --split-us 9000 for round 10)")
     q.add_argument("--sync-shaders", action="store_true", help="block on shader builds for no-skip comparisons")
     q.add_argument(
         "--gpu-trace", action="store_true", help="calibrate and log main command timestamps (diagnostic runs only)"

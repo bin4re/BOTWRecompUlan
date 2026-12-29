@@ -49,7 +49,8 @@ typedef struct {
     uint32_t vs_out_mask;   // fragment: varyings the vertex shader provides
     uint8_t glsl;           // emit Vulkan GLSL (see the contract above) instead of MSL
     bool gmem_linear_lookup;  // Qualcomm compute: cached linear GMap lookup avoids its compiler's binary-search failure
-    uint8_t pad_[6];
+    bool specialize_gmap;   // Vulkan compute: constant 3 selects an empty address table
+    uint8_t pad_[5];
     uint64_t soft_linear;        // bitmask of texture slots i needing software linear filtering (format lacks HW linear filter)
     uint64_t soft_linear_mip;    // subset of soft_linear using mipmapped min_filter (select LOD when >= 2)
     uint64_t soft_linear_rep_u;  // subset of soft_linear using REPEAT wrap on U (wrap[0] == 1; else CLAMP_TO_EDGE)
