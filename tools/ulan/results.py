@@ -144,6 +144,7 @@ def summarize(windows):
         over_100ms_pct=100 * sum(t > 100 for t in periods) / n,
         over_200ms_pct=100 * sum(t > 200 for t in periods) / n,
         skipped_draws=total("skipped_draws"),
+        skipped_building=total("skipped_building"),
         shader_compiles=total("shader_compiles"),
     )
 

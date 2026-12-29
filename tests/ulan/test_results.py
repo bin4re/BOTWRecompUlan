@@ -53,8 +53,23 @@ class TestResults(unittest.TestCase):
         self.assertEqual(heavy["fps"], 10)
         self.assertEqual(heavy["over_100ms_pct"], 25)
         self.assertEqual(heavy["skipped_draws"], 4)
+        self.assertIsNone(heavy["skipped_building"])
         self.assertEqual(heavy["gpu_wait_ms"], 12)
         self.assertIsNone(heavy["gpu_ms"])
+
+    def test_compile_skips_are_separate_from_total_skips(self):
+        for name, skips in (("shadow", 0), ("building", 1)):
+            path = self.sample(name) / "test.scene.out" / "report.csv"
+            path.write_text(
+                "scene,repeat,status,frames,skipped_draws,skipped_building,shader_compiles\n"
+                f"plateau,0,ok,2,2,{skips},3\n"
+            )
+        heavy = results.collect([self.root])[0]["heavy"]
+        self.assertEqual(heavy["skipped_draws"], 4)
+        self.assertEqual(heavy["skipped_building"], 1)
+        self.assertEqual(heavy["shader_compiles"], 6)
+        self.sample("historical")
+        self.assertIsNone(results.collect([self.root])[0]["heavy"]["skipped_building"])
 
     def test_nearest_rank_and_low(self):
         d = self.sample("a", range(1, 202))
