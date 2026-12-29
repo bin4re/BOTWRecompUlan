@@ -35,6 +35,8 @@ static uint64_t early_start, early_draws, early_frame, cum_draws = 128, g_scene_
                                                        now = 9000000;
 static bool in_pass = true, g_debug_frame, g_gpuprof_frame, menu, event, world = true;
 static int g_game_version = 190;
+static struct { bool rt_dirty; } st;
+static unsigned pass_written = 0x12b, naliases, nfeedback, ninplace, wb_npass, nlclear;
 static struct { bool main_begun; } subs[] = {{true}};
 static uint64_t plat_now_ns(void) { return now; }
 static uint64_t renderer_present_count(void) { return frame_id; }
@@ -68,7 +70,43 @@ static void next(void) {
     seq++;
     used = 0;
 }
+static void test_mrt_split(void) {
+    assert(mrt_split_threshold(NULL, true, 2, false) == 1536);
+    assert(mrt_split_threshold("1536", true, 2, false) == 1536);
+    assert(mrt_split_threshold("1280", true, 2, false) == 1280);
+    assert(!mrt_split_threshold("0", true, 2, false));
+    assert(!mrt_split_threshold("1536x", true, 2, false));
+    assert(!mrt_split_threshold(NULL, false, 2, false));
+    assert(!mrt_split_threshold(NULL, true, 0, false));
+    assert(!mrt_split_threshold(NULL, true, 1, false));
+    assert(!mrt_split_threshold("1536", true, 2, true));
+    early_us = 0;
+    assert(!mrt_split_threshold(NULL, true, 2, false));
+    early_us = 9000;
+    assert(can_split_mrt(frame_id) && !can_split_mrt(frame_id + 1));
+#define REJECT_MRT(field, value) do { __typeof__(field) saved = field; field = (value); \
+        assert(!can_split_mrt(frame_id)); field = saved; } while (0)
+    REJECT_MRT(early_us, 0);
+    REJECT_MRT(in_pass, false);
+    REJECT_MRT(st.rt_dirty, true);
+    REJECT_MRT(g_debug_frame, true);
+    REJECT_MRT(g_gpuprof_frame, true);
+    REJECT_MRT(subs[0].main_begun, false);
+    REJECT_MRT(g_game_version, 100);
+    REJECT_MRT(pass_written, 0x100);
+    REJECT_MRT(naliases, 1);
+    REJECT_MRT(nfeedback, 1);
+    REJECT_MRT(ninplace, 1);
+    REJECT_MRT(wb_npass, 1);
+    REJECT_MRT(nlclear, 1);
+    REJECT_MRT(menu, true);
+    REJECT_MRT(event, true);
+    REJECT_MRT(world, false);
+#undef REJECT_MRT
+}
+
 int main(void) {
+    test_mrt_split();
     menu = true;
     submit_at_target_change();
     menu = false;
@@ -89,6 +127,7 @@ int main(void) {
         submit_at_target_change();
     }
     assert(calls == 3);
+    assert(!can_split_mrt(frame_id));
     frame_id++;
     submit_at_target_change();
     assert(calls == 4);

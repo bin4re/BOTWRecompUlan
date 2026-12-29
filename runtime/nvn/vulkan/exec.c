@@ -92,6 +92,11 @@ static VkQueryPool prof_qp;
 static bool trace_ticks;
 static bool trace_mrt;
 static uint64_t mrt_frame;
+#if defined(__linux__) && !defined(__ANDROID__)
+static unsigned mrt_split_draw;
+static uint64_t mrt_split_at;
+static VkRenderingAttachmentInfo mrt_color[6], mrt_depth;
+#endif
 static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) never reset: hitch log
 // Linux Mali: byte-checked fragment hashes, submission-local range cache, early queue work.
 enum { U3_SHADER = 1, U3_UPLOAD = 2, U3_EARLY = 4 };
@@ -2206,22 +2211,35 @@ static bool gmem_miss_log_on(void) {
 }
 #endif
 
+#if defined(__linux__) && !defined(__ANDROID__)
+// MRT timing must cover the entire pass. Unknown overrides fail closed.
+static unsigned mrt_split_threshold(const char *value, bool panvk, unsigned tile_mode, bool tracing_pass) {
+    if (!panvk || !early_us || tile_mode != 2 || tracing_pass) return 0;
+    if (!value || !strcmp(value, "1536")) return 1536;
+    return !strcmp(value, "1280") ? 1280 : 0;
+}
+#endif
+
 void vk_exec_init(void) {
     prof = getenv("LARECOMP_VK_PROF") != NULL;
 #if defined(__linux__) && !defined(__ANDROID__)
     trace_ticks = getenv("LARECOMP_ULAN_GPU_TRACE") && g_vk.props.limits.timestampComputeAndGraphics;
     trace_mrt = trace_ticks && getenv("LARECOMP_ULAN_MRT_TRACE");
     mrt_frame = UINT64_MAX;
+    mrt_split_draw = 0;
+    mrt_split_at = 0;
     if (g_vk.props.vendorID == 0x13B5) {
         // Auto only on the tested PanVK family. LARECOMP_ULAN_TILE=off keeps the
         // original snapshot path. "verify" compares both reads and stalls for readback.
         const char *tile = getenv("LARECOMP_ULAN_TILE");
-        if (!tile && !g_vk.dyn_render && g_vk.props.apiVersion >= VK_API_VERSION_1_2 &&
+        bool panvk = false;
+        if (!g_vk.dyn_render && g_vk.props.apiVersion >= VK_API_VERSION_1_2 &&
             strstr(g_vk.props.deviceName, "G610")) {
             VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
             VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver};
             vkGetPhysicalDeviceProperties2(g_vk.phys, &props);
-            if (driver.driverID == VK_DRIVER_ID_MESA_PANVK) tile = "direct";
+            panvk = driver.driverID == VK_DRIVER_ID_MESA_PANVK;
+            if (!tile && panvk) tile = "direct";
         }
         if (tile && !g_vk.dyn_render && strstr(g_vk.props.deviceName,"G610") &&
             !getenv("LARECOMP_FEEDBACK_INPLACE") && !getenv("LARECOMP_NO_FEEDBACK") &&
@@ -2256,6 +2274,8 @@ void vk_exec_init(void) {
         const char *first = getenv("LARECOMP_ULAN_FIRST_US");
         unsigned long lead = first ? strtoul(first, NULL, 10) : 0;
         first_us = lead && lead < early_us ? (unsigned)lead : early_us;
+        mrt_split_draw = mrt_split_threshold(getenv("LARECOMP_ULAN_MRT_SPLIT"), panvk, vk_tile_mode, trace_mrt);
+        LOG("[mrt-split] threshold=%u\n", mrt_split_draw);
         LOG("[r3] mask %u early_us %u first_us %u\n", ulan3, early_us, first_us);
         const char *direct = getenv("LARECOMP_ULAN_DIRECT_CS");
         ulan_direct_cs = direct && !strcmp(direct, "1") && strstr(g_vk.props.deviceName, "G610") &&
@@ -3023,6 +3043,26 @@ static void begin_pass(void) {
     }
     vk_begin_rendering(cb, &ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
                        (VkSampleCountFlagBits)pass_samples);
+#if defined(__linux__) && !defined(__ANDROID__)
+    // Keep exactly the live views (including the dropped duplicate slots). Rebuilding
+    // the pass from later channel masks could select a different duplicate.
+    mrt_split_at = 0;
+    if (mrt_split_draw && pass_w == 640 && pass_h == 360 && !wb_npass && has_d && !has_s &&
+        pass_depth == VK_FORMAT_D32_SFLOAT && vk_tile_pass(pass_ncolor, pass_color, pass_samples) &&
+        pass_color[0] == VK_FORMAT_R8G8B8A8_UNORM && pass_color[5] == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+        da.storeOp == VK_ATTACHMENT_STORE_OP_STORE) {
+        bool stored = true;
+        for (unsigned i = 0; i < 6; i++) {
+            mrt_color[i] = ca[i];
+            if (!ca[i].imageView) continue;
+            stored &= ca[i].storeOp == VK_ATTACHMENT_STORE_OP_STORE;
+            mrt_color[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        }
+        mrt_depth = da;
+        mrt_depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        if (stored) mrt_split_at = cum_draws + mrt_split_draw;
+    }
+#endif
     if (vk_tile_mode) {
         bool ok=vk_tile_pass(pass_ncolor,pass_color,pass_samples);
         tile_views[0]=ok?ca[1].imageView:VK_NULL_HANDLE;
@@ -10336,7 +10376,39 @@ int vk_ab(const char *what) {
     return (int)((renderer_present_count() / (uint64_t)n) & 1);
 }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+static bool can_split_mrt(uint64_t frame) {
+    extern bool widescreen_world_play(void), framepace_in_event(void);
+    return early_us && in_pass && !st.rt_dirty && !g_debug_frame && !g_gpuprof_frame && subs[cur_sub].main_begun &&
+           g_game_version == 190 && frame && frame == g_scene_frame && !(early_frame == frame && early_count) &&
+           pass_written == 0x12b && !naliases && !nfeedback && !ninplace && !wb_npass && !nlclear &&
+           !no_chunks_now() && widescreen_world_play() && !framepace_in_event() && AB("early") != 0;
+}
+#endif
+
 static void split_long_pass(void) {
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (!mrt_split_at || cum_draws != mrt_split_at) return;
+    mrt_split_at = 0;
+    uint64_t frame = renderer_present_count();
+    if (!can_split_mrt(frame)) return;
+    // No draw is being prepared. Keep pass_written and the logical attachment state.
+    // vk_cmd invalidates cached Vulkan bindings when it begins the new buffer.
+    if (trace_ticks || prof) LOG("[mrt-split] frame=%llu draws=%u\n", (unsigned long long)frame, mrt_split_draw);
+    renderer_submit();
+    early_frame = frame;
+    early_count = 1;
+    early_total++;
+    VkCommandBuffer cb = vk_cmd();
+    vk_full_barrier(cb);
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {pass_w, pass_h}},
+                          .layerCount = 1, .colorAttachmentCount = 6, .pColorAttachments = mrt_color,
+                          .pDepthAttachment = &mrt_depth};
+    vk_begin_rendering(cb, &ri, pass_color, pass_depth, VK_SAMPLE_COUNT_1_BIT);
+    pipeline_dirty = true;
+    in_pass = true;
+    stat_passes++;
+#endif
 #ifdef __ANDROID__
     static long split = -1;
     if (split < 0) {  // (3 ms by default; not on Qualcomm's driver, as LARECOMP_VK_CHUNK_US)
@@ -10352,8 +10424,8 @@ static void split_long_pass(void) {
 #endif
 }
 
-// Only submit at a real target change. Do not cut a pass in two or dispatch from a
-// partially prepared draw. Limit the number of in-flight chunks and leave menus alone.
+// The ordinary timer only submits at a real target change. Share the per-frame
+// submission budget with the G-buffer split above.
 static void submit_at_target_change(void) {
     if (!early_us || !in_pass || g_debug_frame || g_gpuprof_frame ||
         cum_draws - early_draws < 128 || !subs[cur_sub].main_begun) return;

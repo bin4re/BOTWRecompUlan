@@ -29,6 +29,8 @@ def extract(source, start, end):
 def prepare_cache(work):
     source = (NVN / "vulkan/exec.c").read_text(encoding="utf-8")
     sections = [
+        ("static unsigned mrt_split_threshold(", "#endif"),
+        ("static bool can_split_mrt(uint64_t frame) {", "#endif"),
         (
             "static void submit_at_target_change(void) {",
             "static void exec_list(uint64_t handle, int depth) {",

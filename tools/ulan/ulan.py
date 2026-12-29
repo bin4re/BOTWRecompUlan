@@ -241,6 +241,10 @@ def bench(a):
         overrides["LARECOMP_ULAN_GPU_TRACE"] = "1"
     if a.tile:
         overrides["LARECOMP_ULAN_TILE"] = a.tile
+    if a.mrt_split is not None:
+        if a.mrt_split and (a.mrt_trace or a.tile == "off" or a.split_us == 0):
+            raise ValueError("mrt-split needs tile reads and early submissions, without mrt-trace")
+        overrides["LARECOMP_ULAN_MRT_SPLIT"] = str(a.mrt_split)
     if a.split_us is not None:
         if not 0 <= a.split_us <= 100000:
             raise ValueError("split-us out of range")
@@ -324,6 +328,10 @@ def main(argv):
     q.add_argument("--workers", type=int, default=8)
     q.add_argument("--tile", choices=["off", "direct"])
     q.add_argument("--split-us", type=int)
+    q.add_argument(
+        "--mrt-split", type=int, choices=[0, 1280, 1536],
+        help="G-buffer draws before first submission on PanVK G610 (default 1536, 0 disables the in-pass split)",
+    )
     q.add_argument("--direct-cs", action="store_true", help="test direct compute access on a placed G610 heap")
     q.add_argument("--sync-shaders", action="store_true", help="block on shader builds for no-skip comparisons")
     q.add_argument(
