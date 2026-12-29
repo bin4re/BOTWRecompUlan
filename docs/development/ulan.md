@@ -91,8 +91,24 @@ ulan compare "$work/A" "$work/B"
 - `compare` 计算 B 相对 A 的变化。核对机位、存档、应用缓存、设置、驱动和已有的游戏代码库等元数据。两组可改变程序、工作线程或实验开关，工具会列出差异。同组不能混入不同开关或程序。先控制变量，再解释结果。
 - 只接受 `status=ok` 的有效窗口。逐帧检查 `window=1`、帧数与序号连续性。帧率为 `1000 × 帧数 / 总帧时毫秒数`。默认 P50/P95/P99 与运行时一致，在升序数组取 `floor((n-1) × p)`。另列 `p99_nearest_rank_ms`，其下标为 `ceil(n × 0.99)-1`。1% Low 和 0.1% Low 取最慢对应比例帧的平均帧时换算帧率。
 - `over_15fps_budget_pct` 表示超过 66.67 ms 的比例，另列超过 100/200 ms 的比例。Linux 使用完整帧周期，超过 100 ms 的帧仍计入。`cpu_ms` 是扣除阻塞时间后的墙钟估算，`gpu_wait_ms` 是 CPU 等待 GPU 的时间。`gpu_ms=N/A` 代表没有完整 GPU 执行时间，不能用等待值替代。
-- `skipped_draws` 表示跳过的绘制次数。跳绘差异、温度和后台任务都可能干扰结果。不可只看平均 FPS，需结合 P99、编译、命中次数及人工画质检查。截图、验证层和插桩驱动应单独运行。
+- `skipped_draws` 是总跳绘次数，包括关闭阴影时主动省去的绘制。`skipped_building` 单列因编译未完成而跳过的次数，旧报表缺列时显示 `N/A`。`shader_compiles` 统计编译次数。还要结合 P99、温度、后台任务和人工画质检查。截图、验证层和插桩驱动应单独运行。
 
-## 5. 故障处理
+## 5. 分开测量提交和大型通道
+
+沿用第 2 节的 `bench` 函数。以下开关只影响本次启动。详见[第五至七轮实测](../records/2026-12-29-01-rk3588-rendering-and-quality.md)。
+
+```sh
+bench plateau-heavy --sync-shaders --window 20 --out "$work/default" --run
+bench plateau-heavy --sync-shaders --window 20 --first-us 1000 --out "$work/first" --run
+bench plateau-heavy --sync-shaders --window 20 --first-us 1000 --direct-cs --out "$work/direct" --run
+bench plateau-heavy --sync-shaders --mrt-trace --out "$work/trace" --run
+```
+
+- `--sync-shaders` 让编译中的绘制等待，适合隔离异步跳绘的影响。仍需检查窗口内的编译次数与慢帧。
+- `--first-us` 单独改变首次提前提交的阈值。省略或传 0 时跟随后续阈值，默认 9000 微秒。`--direct-cs` 允许符合条件的 G610 计算任务直接使用已映射的共享堆，默认关闭。
+- `--gpu-trace` 使用本机 Vulkan 测试校准时间戳，统计主命令缓冲的时间跨度、覆盖区间并集和间隙。`--mrt-trace` 同时打开该选项，在每帧首个六颜色附件带深度的通道前后打点。检查 `mrt.csv` 的样本数和绘制数，确认两个版本测到同一段工作。
+- `record_ms` 是主机录制时间，`pass_ms` 是第二个标记到通道结束的 GPU 时间。`entry_marker_ms` 涵盖入口屏障附近的两个标记。标记本身会改变调度，不能把这个数当作可省掉的等待。CPU 与 GPU 部分重叠。正式帧率对照关闭两种跟踪。
+
+## 6. 故障处理
 
 先看单次目录中的 `start.log`、`v190/botwrecomp.log` 和 `test.scene.out/report.json`。若出现 `harness_error`，按失败阶段排查存档、位置、锁时和相机。未完成的目录会导致整组统计失败，请保留现场并对有效目录显式运行 `stats`。GPU 丢失时按 [PanVK 诊断指南](../../tools/ulan/panvk/README.md) 使用独立驱动复现。没有内核日志权限可以用 `--no-kernel`，不要以 root 运行游戏。
