@@ -27,7 +27,7 @@ BOTWRecompUlan 是《塞尔达传说：旷野之息》面向幽兰本的 Linux A
 2. 进入解压后的 `BOTWRecompUlan-linux-aarch64` 目录。如果缺少系统依赖，先运行 `./scripts/setup.sh --system`，该选项会通过 apt 安装软件包。系统依赖已就绪时只需运行 `./scripts/setup.sh`。两种方式都会创建 `tools/venv` 并安装 Python 依赖。
 3. 运行 `./run-botw.sh`。在 **Game Files** 里选择自己提取的游戏目录，目录下应有 `exefs/` 和 `romfs/`（或 `romfs.bin`）。选择 **Set up game files**，等待首次构建完成，再选择 **PLAY**。
 
-启动器设置入口为 **SETTINGS**。游戏中可按 `F1`、`Esc` 或手柄的 `Minus + Plus` 打开菜单。首次进入新区域时可能因编译着色器而短暂卡顿。
+启动器设置入口为 **SETTINGS**。游戏中可按 `F1`、`Esc` 或手柄的 `Minus + Plus` 打开菜单。
 
 ## 升级、存档与配置
 
@@ -50,9 +50,14 @@ BOTWRecompUlan 是《塞尔达传说：旷野之息》面向幽兰本的 Linux A
 
 幽兰本建议先用 FSR1、50% 内部渲染分辨率和 1280×720 输出。实际表现随场景、视角、驱动、温度和着色器缓存状态变化。对照数据和测试方法见下方技术记录。
 
+本分支第十六轮起，Linux 1.9.0 日常启动默认启用同步构建和着色器翻译缓存。直接运行 `./run-botw.sh` 即可自动积累、下次复用。首次进入新区域、更新运行时后可能等待数秒，不需要清缓存。旧发行包的默认值以对应版本为准。
+
 需要排查画面问题时，以下命令只影响本次启动。每次只改一个选项，便于比较。
 
 ```sh
+# 恢复旧的异步启动方式（不要同时设置 LARECOMP_SYNC_SHADERS）
+LARECOMP_ULAN_META=0 ./run-botw.sh
+
 # 贴花、草地或道路异常时，恢复反馈复制
 LARECOMP_ULAN_TILE=off ./run-botw.sh
 

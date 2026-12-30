@@ -51,7 +51,7 @@ typedef VkSpan CbwinSpan;
 #define MW_TRANSLATOR_ID "unknown"
 #endif
 #if defined(__linux__) && !defined(__ANDROID__)
-// Separate opt-in desktop translations from exact-binary benchmark entries.
+// Separate desktop translations from exact-binary benchmark entries.
 static const char *linux_meta_id;
 #define MW_META_BUILD_ID linux_meta_id
 #else
@@ -1701,11 +1701,23 @@ static void *worker(void *a) {
     return NULL;
 }
 
+#if defined(__linux__) && !defined(__ANDROID__) && defined(ULAN_META_ID)
+static bool desktop_meta_requested(void) {
+    const char *mode = getenv("LARECOMP_ULAN_META");
+    return (mode ? !strcmp(mode, "1") : !g_benchmark) && sizeof(ULAN_META_ID) == 65 &&
+           strspn(ULAN_META_ID, "0123456789abcdef") == 64;
+}
+#endif
+
 static bool sync_shaders(void) {
     static _Atomic int v = -1;
     int cached = atomic_load_explicit(&v, memory_order_relaxed);
     if (cached < 0) {
         cached = getenv("LARECOMP_SYNC_SHADERS") != NULL ? 1 : 0;
+#if defined(__linux__) && !defined(__ANDROID__) && defined(ULAN_META_ID)
+        // Desktop 1.9.0 uses the tested synchronous path. Benchmarks stay explicit.
+        if (!g_benchmark && g_game_version == 190 && desktop_meta_requested()) cached = 1;
+#endif
         atomic_store_explicit(&v, cached, memory_order_relaxed);
     }
     return cached != 0;
@@ -3533,9 +3545,7 @@ static void init_meta_cache_env(void) {
         linux_meta_id = id;
     } else {
 #ifdef ULAN_META_ID
-        const char *mode = getenv("LARECOMP_ULAN_META");
-        if (!mode || strcmp(mode, "1") || !sync_shaders() || sizeof(ULAN_META_ID) != 65 ||
-            strspn(ULAN_META_ID, "0123456789abcdef") != 64) return;
+        if (!desktop_meta_requested() || !sync_shaders()) return;
         linux_meta_id = "ulan-190-sync:" ULAN_META_ID;
 #else
         return;

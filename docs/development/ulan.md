@@ -113,7 +113,7 @@ bench plateau-heavy --sync-shaders --mrt-trace --out "$work/trace" --run
 ```
 
 - `--sync-shaders` 让编译中的绘制等待，适合隔离异步跳绘的影响。仍需检查窗口内的编译次数与慢帧。
-- `--daily-meta --sync-shaders` 测试 Linux 1.9.0 日常翻译缓存。日常从仓库根目录用 `LARECOMP_SYNC_SHADERS=1 LARECOMP_ULAN_META=1 ./run-botw.sh` 启动，首次自动积累；不带这两个变量恢复原启动方式。它与绑定完整程序指纹的 `--shader-meta` 互斥。首次访问仍会卡顿，详见[第十四、十五轮记录和复测步骤](../records/2026-12-29-05-rk3588-cache.md)。
+- `--daily-meta --sync-shaders` 测试 Linux 1.9.0 日常翻译缓存，与绑定完整程序指纹的 `--shader-meta` 互斥。第十六轮起普通启动默认启用同步和翻译缓存，基准仍须显式开启。日常用 `LARECOMP_META_CACHE=0 ./run-botw.sh` 只禁用翻译复用；要恢复旧异步路径，先 `unset LARECOMP_SYNC_SHADERS` 再用 `LARECOMP_ULAN_META=0 ./run-botw.sh`。见[第十六轮实测](../records/2026-12-30-01-rk3588-dependencies.md)和[预热及复测步骤](../records/2026-12-29-05-rk3588-cache.md)。
 - `--mrt-split` 以绘制次数为单位。指定通道默认 1536，也可试 1280。传 0 仅关闭通道内拆分，便于复现第五至七轮的调度。`--tile off`、`--split-us 0`、`--mrt-trace` 均自动禁用拆分，与显式非零拆分值互斥。用 `--gpu-trace` 检查日志中的 `[mrt-split] frame=… draws=…`。初始化时的 `threshold` 仅表示策略选择。
 - `--first-us` 单独改变目标切换时首次提前提交的计时阈值。省略或传 0 时跟随后续阈值。PanVK G610、1.9.0、直接瓦片读取且未启用 MRT 跟踪时默认 7000 微秒。其他正常计时路径沿用 9000 微秒。两种路径共享每帧的提前提交次数限制。
 - `--staged-cs` 强制暂存复制，`--direct-cs` 仅开启普通直读，`--fast-cs` 请求专用直读，三者互斥。上述 7000 微秒默认条件下自动请求专用直读，实际使用还要满足堆和管线条件。`--sync-shaders` 仍允许可选专用管线在后台构建。要复测第十轮策略，加 `--staged-cs --split-us 9000`，保留 1536 次绘制拆分。
