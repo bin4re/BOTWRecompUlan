@@ -25,7 +25,12 @@ install -m 644 "$MESA_LIB" "$PKG/deps/mesa/libvulkan_panfrost.so"
 install -m 644 README.md NOTICE.md LICENSE "$PKG/"
 install -m 644 docs/linux.md "$PKG/docs/"
 # Keep the offline README links usable. Never copy traces, saves or captures.
-mkdir -p "$PKG/docs/records"
+mkdir -p "$PKG/docs/records" "$PKG/docs/development" "$PKG/tools/ulan/panvk" "$PKG/runtime/nvn/vulkan/lsfg"
+install -m 644 docs/BENCHMARK.md "$PKG/docs/"
+install -m 644 docs/development/ulan.md docs/development/real-scenes.md "$PKG/docs/development/"
+install -m 644 tools/ulan/panvk/README.md "$PKG/tools/ulan/panvk/"
+# NOTICE links to these license texts, not to an Android binary or module.
+install -m 644 runtime/nvn/vulkan/lsfg/LICENSE.md runtime/nvn/vulkan/lsfg/COPYING "$PKG/runtime/nvn/vulkan/lsfg/"
 install -m 644 docs/records/????-??-??-??-*.md "$PKG/docs/records/"
 install -m 644 tools/gen.py tools/nso.py tools/analyze.py tools/lifter.py tools/passes.py tools/patches.py tools/simd_c.py "$PKG/tools/"
 install -m 644 runtime/cpu.h runtime/simd.h runtime/simd_fp.h runtime/gamelib.h runtime/hle/hle_symbols.txt tools/gamelib_entry.c "$PKG/gamelib-src/"

@@ -10,7 +10,9 @@ BOTWRecompUlan 是《塞尔达传说：旷野之息》面向幽兰本的 Linux A
 
 针对 RK3588 和 Mali-G610，运行时通过 `memfd` 与 `udmabuf` 让 CPU 和 GPU 共享游戏内存，在渲染目标切换时提前提交任务，并对部分地形贴花直接读取瓦片内的颜色数据。项目还修复了压缩纹理视图越界导致的固定场景崩溃（`TILE_RANGE_FAULT`），已通过实机回归。
 
-下载、版本变更和各版已知问题见 [Ulan Releases](https://github.com/bin4re/BOTWRecompUlan/releases)。
+**[下载幽兰本 Linux ARM64 运行时](https://github.com/bin4re/BOTWRecompUlan/releases)** · [安装](#使用预编译包) · [升级与存档](#升级存档与配置) · [性能与兼容性](#性能与兼容性)
+
+从 `v2026.12.30` 起，幽兰本版按构建日期独立编号。它与游戏版本（如 `1.9.0`）和 Android 上游版本无关。旧版标签和下载链接保持不变。
 
 ## 运行条件
 
@@ -31,7 +33,7 @@ BOTWRecompUlan 是《塞尔达传说：旷野之息》面向幽兰本的 Linux A
 
 ## 升级、存档与配置
 
-更新前退出游戏，备份当前数据目录下各版本的 `save/` 和 `botwrecompandroid.ini`。**配置文件和默认数据目录保留原名**，无需手动改名。
+更新前退出游戏，备份当前数据目录下各版本的 `save/` 和 `botwrecompandroid.ini`。将新版解压到新目录，重新运行安装脚本，不要覆盖旧目录。**配置文件和默认数据目录保留原名**，无需手动改名。
 
 - 启动目录已有 `extracted/` 时，使用该目录的上级作为数据根目录，即项目或便携包所在目录。
 - 普通 Linux 安装默认使用 `$XDG_DATA_HOME/botwrecompandroid/`，未设置 `XDG_DATA_HOME` 时使用 `~/.local/share/botwrecompandroid/`。
@@ -44,19 +46,24 @@ BOTWRecompUlan 是《塞尔达传说：旷野之息》面向幽兰本的 Linux A
 | 1.8.2 | `v182/extracted/`、`v182/save/` |
 | 1.9.0 | `v190/extracted/`、`v190/save/` |
 
-`game_version.txt` 记录当前选择，例如 `190`。各版本支持程度可能不同。若更新后提示重建游戏代码，在启动器中重新构建，不要删除存档。
+`game_version.txt` 记录当前选择，例如 `190`。便携安装换目录后不会自动发现旧目录中的数据。以 1.9.0 为例，可在新版目录执行 `LARECOMP_DATA_ROOT="/旧目录/v190" ./run-botw.sh`（替换为实际绝对路径）。确认读到原存档后再整理旧目录。若更新后提示重建游戏代码，在启动器中重新构建，不要删除存档。
 
 ## 性能与兼容性
 
 幽兰本建议先用 FSR1、50% 内部渲染分辨率和 1280×720 输出。实际表现随场景、视角、驱动、温度和着色器缓存状态变化。对照数据和测试方法见下方技术记录。
 
-本分支第十六轮起，Linux 1.9.0 日常启动默认启用同步构建和着色器翻译缓存。直接运行 `./run-botw.sh` 即可自动积累、下次复用。首次进入新区域、更新运行时后可能等待数秒，不需要清缓存。旧发行包的默认值以对应版本为准。
+- **默认启用**：本版 Linux 运行时在游戏 1.9.0 下同步构建着色器，并复用与渲染源码指纹匹配的翻译缓存。直接运行 `./run-botw.sh` 即可。首次进入新区域或更新后可能等待数秒，不需要清缓存。
+- **自动修复**：缺失的顶点属性改用设备允许的空闲绑定槽。静态和动态路径均生效，无需打开任何开关。
+- **可选，默认关闭**：Linux 动态顶点输入可减少管线切换，但实测重场景的慢帧并未改善。建议先用默认设置。需要对照时用 `LARECOMP_DYN_VI=1 ./run-botw.sh`，日志中出现 `[vk-cap] dynamic vertex input: on` 才表示已启用。退出后正常启动即可恢复静态输入。
 
 需要排查画面问题时，以下命令只影响本次启动。每次只改一个选项，便于比较。
 
 ```sh
-# 恢复旧的异步启动方式（不要同时设置 LARECOMP_SYNC_SHADERS）
-LARECOMP_ULAN_META=0 ./run-botw.sh
+# 仅关闭翻译缓存，保留同步构建
+LARECOMP_META_CACHE=0 ./run-botw.sh
+
+# 恢复旧的异步启动方式
+env -u LARECOMP_SYNC_SHADERS LARECOMP_ULAN_META=0 ./run-botw.sh
 
 # 贴花、草地或道路异常时，恢复反馈复制
 LARECOMP_ULAN_TILE=off ./run-botw.sh
@@ -103,6 +110,11 @@ cp -i build/botwgame.so build/botwgame.so.id v190/extracted/
 - [第八至十轮实测与 G-buffer 提前提交](docs/records/2026-12-29-02-rk3588-mrt-split.md)
 - [第十一、十二轮计算专用化、首次加载与跨区域复测](docs/records/2026-12-29-03-rk3588-compute.md)
 - [第十三轮首批提交、历史颜色和村中心实测](docs/records/2026-12-29-04-rk3588-scene.md)
+- [第十四、十五轮村内长帧与翻译缓存](docs/records/2026-12-29-05-rk3588-cache.md)
+- [第十六轮默认缓存策略与跨帧等待](docs/records/2026-12-30-01-rk3588-dependencies.md)
+- [第十七轮首次提交前的 CPU 录制](docs/records/2026-12-30-02-rk3588-first-batch.md)
+- [第十八轮管线切换归因与动态顶点输入原型](docs/records/2026-12-30-03-rk3588-pipeline-changes.md)
+- [第十九轮零值槽修复、动态顶点输入与实机验证](docs/records/2026-12-30-04-rk3588-vertex-input.md)
 - [幽兰本开发者工具与固定机位基准](docs/development/ulan.md)
 
 ## 上游与许可

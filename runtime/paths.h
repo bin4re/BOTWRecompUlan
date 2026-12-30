@@ -32,7 +32,7 @@ extern "C" {
 #if defined(__linux__) && !defined(__ANDROID__)
 #define RT_ULAN_DESKTOP 1
 #define RT_PRODUCT_NAME "BOTWRecompUlan"
-#define RT_ULAN_VERSION "0.4.11-ulan.2-rc1"
+#define RT_ULAN_VERSION "2026.12.30"
 #else
 #define RT_ULAN_DESKTOP 0
 #define RT_PRODUCT_NAME "BOTWRecompAndroid"
