@@ -650,6 +650,9 @@ static void create_device(void) {
         has_ext(ep, ne, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) ? "yes" : "no",
         VK_API_VERSION_MAJOR(g_vk.api), VK_API_VERSION_MINOR(g_vk.api));
     bool robustness2 = false;  // (frame generation's null descriptors: not wired up in the desktop port yet)
+    const char *dvi = getenv("LARECOMP_DYN_VI"), *no_dvi = getenv("LARECOMP_NO_DYN_VI");
+    bool want_dvi = dvi && !strcmp(dvi, "1") && !(no_dvi && atoi(no_dvi));
+    bool have_dyn_vi = has_ext(ep, ne, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
 #endif
     free(ep);
 
@@ -962,6 +965,21 @@ static void create_device(void) {
         vids.pNext = f.pNext;
         f.pNext = &vids;
     }
+#elif defined(__linux__)
+    // Independent of dynamic rendering and extended dynamic state.
+    VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vids = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
+    g_vk.dyn_vi = false;
+    if (want_dvi && have_dyn_vi && n_ext < sizeof ext / sizeof *ext) {
+        VkPhysicalDeviceFeatures2 query = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &vids};
+        vkGetPhysicalDeviceFeatures2(g_vk.phys, &query);
+        if (vids.vertexInputDynamicState) {
+            ext[n_ext++] = VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME;
+            vids.pNext = f.pNext;
+            f.pNext = &vids;
+            g_vk.dyn_vi = true;
+        }
+    }
 #endif
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.qfam,
@@ -977,6 +995,12 @@ static void create_device(void) {
         LOG("[vk-cap] dynamic vertex input disabled: vkCmdSetVertexInputEXT missing from driver\n");
     }
     LOG("[vk] Vulkan %u.%u device, %u extensions\n", VK_API_VERSION_MAJOR(g_vk.api), VK_API_VERSION_MINOR(g_vk.api), n_ext);
+#elif defined(__linux__)
+    g_vk.set_vertex_input = g_vk.dyn_vi ? (PFN_vkCmdSetVertexInputEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetVertexInputEXT") : NULL;
+    g_vk.dyn_vi = g_vk.set_vertex_input != NULL;
+    LOG("[vk-cap] dynamic vertex input: %s (%s)\n", g_vk.dyn_vi ? "on" : "off",
+        !want_dvi ? "not requested" : !have_dyn_vi ? "missing extension" : !vids.vertexInputDynamicState ? "feature unavailable" :
+        !g_vk.dyn_vi ? "missing command" : "LARECOMP_DYN_VI");
 #endif
     vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 0, &g_vk.queue);
 

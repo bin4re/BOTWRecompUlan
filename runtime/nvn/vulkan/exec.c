@@ -4269,7 +4269,6 @@ typedef struct {
 } PipeFx;
 
 // Everything a pipeline bakes in, captured by value so it can be built on a worker thread.
-#define ZERO_BINDING 16
 typedef struct {
     Prog *prog;
     VkFormat color[8], depth, stencil;
@@ -4280,6 +4279,7 @@ typedef struct {
     uint8_t blend[8][8];
     uint8_t blend_on, a2c, topo_class, poly_fill, depth_clamp;
     uint8_t prim_restart;  // (no extended dynamic state 2 only: primitive restart is pipeline state then)
+    uint8_t vi_fallback;   // static layout on a device using dynamic vertex input
     uint32_t write_mask[8];
     PipeFx fx;
 } PipeKey;
@@ -4509,14 +4509,24 @@ static void build_pipeline(void *arg) {
     VkVertexInputBindingDivisorDescriptionEXT vd[17];
     VkPipelineVertexInputDivisorStateCreateInfoEXT dvi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT};
     VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    if (!g_vk.dyn_vi) {
+    bool dynamic_vi = g_vk.dyn_vi && !k->vi_fallback;
+    if (!dynamic_vi) {
         uint32_t na = 0, nb = 0, nd = 0;
-        for (int i = 0; i < 32; i++)
-            if (k->attr_mask & (1u << i)) va[na++] = (VkVertexInputAttributeDescription){(uint32_t)i, k->attr_bind[i], k->attr_fmt[i], k->attr_off[i]};
+        uint32_t zero = vk_vi_zero_slot(k->used_streams, g_vk.props.limits.maxVertexInputBindings);
+        // 16 distinct real streams plus a missing input needs at least 17 attributes.
+        // Never alias a live stream or issue an out-of-range bind on an unsupported layout.
+        if ((k->used_streams & (1u << ZERO_BINDING)) && zero == UINT32_MAX)
+            FATAL("No free Vulkan vertex binding for a constant attribute");
+        for (int i = 0; i < 32; i++) {
+            if (!(k->attr_mask & (1u << i))) continue;
+            uint32_t binding = k->attr_bind[i] == ZERO_BINDING ? zero : k->attr_bind[i];
+            va[na++] = (VkVertexInputAttributeDescription){(uint32_t)i, binding, k->attr_fmt[i], k->attr_off[i]};
+        }
         for (uint32_t s = 0; s < 17; s++) {
             if (!(k->used_streams & (1u << s))) continue;
             bool inst = k->divisor[s] != 0;
-            vb[nb++] = (VkVertexInputBindingDescription){s, k->stride[s], inst ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
+            uint32_t binding = s == ZERO_BINDING ? zero : s;
+            vb[nb++] = (VkVertexInputBindingDescription){binding, k->stride[s], inst ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
             if (inst && k->divisor[s] > 1 && g_vk.divisor) vd[nd++] = (VkVertexInputBindingDivisorDescriptionEXT){s, k->divisor[s]};
         }
         dvi.vertexBindingDivisorCount = nd;
@@ -4555,10 +4565,10 @@ static void build_pipeline(void *arg) {
                                               .attachmentCount = k->ncolor, .pAttachments = cba};
     VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
                                            .dynamicStateCount = NDYN, .pDynamicStates = DYN};
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__linux__)
     _Static_assert(sizeof DYN / sizeof DYN[0] < 20, "gdyn buffer too small for VK_DYNAMIC_STATE_VERTEX_INPUT_EXT");
     VkDynamicState gdyn[20];
-    if (g_vk.dyn_vi) {
+    if (dynamic_vi) {
         uint32_t ngdyn = NDYN;
         memcpy(gdyn, DYN, ngdyn * sizeof *gdyn);
         gdyn[ngdyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;
@@ -4582,7 +4592,7 @@ static void build_pipeline(void *arg) {
                                         .pColorAttachmentFormats = k->color, .depthAttachmentFormat = k->depth,
                                         .stencilAttachmentFormat = k->stencil};
     VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri, .stageCount = 2,
-                                       .pStages = stages, .pVertexInputState = g_vk.dyn_vi ? NULL : &vi, .pInputAssemblyState = &ia,
+                                       .pStages = stages, .pVertexInputState = dynamic_vi ? NULL : &vi, .pInputAssemblyState = &ia,
                                        .pViewportState = &vs, .pRasterizationState = &rs, .pMultisampleState = &ms,
                                        .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dy,
                                        .layout = k->prog->layout};
@@ -9122,10 +9132,17 @@ static void draw_(CmdRec *r, bool indexed) {
         verify = getenv("LARECOMP_VK_PIPE_VERIFY") != NULL;
     }
     static VkDynVi cur_vi;
-    if (g_vk.dyn_vi && (cur_vi.gen != vi_gen || cur_vi.attr_mask != pr->vi->attr_mask))
+    static bool vi_fallback;
+    if (g_vk.dyn_vi && (cur_vi.gen != vi_gen || cur_vi.attr_mask != pr->vi->attr_mask)) {
         vk_build_dyn_vi(pr->vi->attr_mask, st.nattrib, st.attrib, st.nstream, st.stream, g_vk.divisor,
                         dyn_vi_fmt, &cur_vi, vi_gen);
+#if defined(__linux__) && !defined(__ANDROID__)
+        vi_fallback = !vk_prepare_dyn_vi(&cur_vi, &g_vk.props.limits);
+#endif
+    }
+    bool dynamic_vi = g_vk.dyn_vi && !vi_fallback;
     bool hit = reuse && !pipeline_dirty && last_pipeline &&
+               last_pipeline->k.vi_fallback == vi_fallback &&
                last_pipeline->k.prog == pr && last_pipeline->k.topo_class == cls && last_pipeline->k.prim_restart == pre_key &&
                (g_vk.eds || !memcmp(&last_pipeline->k.fx, &fx, sizeof fx));
     Pipe *pp = hit ? last_pipeline : NULL;
@@ -9140,7 +9157,8 @@ static void draw_(CmdRec *r, bool indexed) {
         k.depth = pass_depth;
         k.stencil = pass_stencil;
         k.samples = pass_samples;
-        if (!g_vk.dyn_vi) {
+        k.vi_fallback = vi_fallback;
+        if (!dynamic_vi) {
             for (int i = 0; i < 32; i++) {
                 if (!(pr->vi->attr_mask & (1u << i))) continue;
                 k.attr_mask |= 1u << i;
@@ -9246,11 +9264,17 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     ss_enabled();
     if (ss_need(SS_PIPE, ss.pipe == pp->pipe)) { ss.pipe = pp->pipe; stat_pipe_binds++; vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pipe); }
-#ifdef __ANDROID__
-    if (g_vk.dyn_vi && ss_need(SS_VI, ss.vi_gen == vi_gen && ss.vi_mask == pr->vi->attr_mask)) {
+#if defined(__ANDROID__) || defined(__linux__)
+    if (!dynamic_vi) ss.known &= ~SS_VI;
+    if (dynamic_vi && ss_need(SS_VI, ss.vi_gen == vi_gen && ss.vi_mask == pr->vi->attr_mask)) {
         ss.vi_gen = vi_gen;
         ss.vi_mask = pr->vi->attr_mask;
-        vkCmdSetVertexInputEXT(cb, cur_vi.nb, cur_vi.nb ? cur_vi.vb : NULL, cur_vi.na, cur_vi.na ? cur_vi.va : NULL);
+#ifdef __ANDROID__
+        PFN_vkCmdSetVertexInputEXT set_vi = vkCmdSetVertexInputEXT;
+#else
+        PFN_vkCmdSetVertexInputEXT set_vi = g_vk.set_vertex_input;
+#endif
+        set_vi(cb, cur_vi.nb, cur_vi.nb ? cur_vi.vb : NULL, cur_vi.na, cur_vi.na ? cur_vi.va : NULL);
     }
 #endif
     pp->used_s = g_exec_s, pp->seq = vk_pending_seq();  // (pipe_evict)
@@ -9495,9 +9519,9 @@ static void draw_(CmdRec *r, bool indexed) {
     }
 
     // ---- vertex streams: the range this draw can read, copied once per submission
-    uint32_t used_streams = g_vk.dyn_vi ? cur_vi.used_streams : pp->k.used_streams;
-    const uint32_t *vi_strides = g_vk.dyn_vi ? cur_vi.stride : pp->k.stride;
-    const uint32_t *vi_divisors = g_vk.dyn_vi ? cur_vi.divisor : pp->k.divisor;
+    uint32_t used_streams = dynamic_vi ? cur_vi.used_streams : pp->k.used_streams;
+    const uint32_t *vi_strides = dynamic_vi ? cur_vi.stride : pp->k.stride;
+    const uint32_t *vi_divisors = dynamic_vi ? cur_vi.divisor : pp->k.divisor;
     for (int s = 0; s < 17; s++) {
         if (!(used_streams & (1u << s))) continue;
         VkSpan sp;
@@ -9547,10 +9571,12 @@ static void draw_(CmdRec *r, bool indexed) {
             if (!v.addr) { static const uint8_t zero[256]; sp = vk_transient_copy(zero, 256, 16); }
             else sp = guest_copy(v.addr, need ? need : 16);
         }
+        // Cache physical slots: a later layout can use this slot for real data.
+        uint32_t slot = s == ZERO_BINDING ? vk_vi_zero_slot(used_streams, g_vk.props.limits.maxVertexInputBindings) : (uint32_t)s;
         VkDeviceSize off = sp.off;
-        if (ss_on && (ss.vb_known >> s & 1) && ss.vb[s] == sp.buf && ss.vo[s] == off) continue;
-        ss.vb[s] = sp.buf; ss.vo[s] = off; ss.vb_known |= 1u << s;
-        vkCmdBindVertexBuffers(cb, (uint32_t)s, 1, &sp.buf, &off);
+        if (ss_on && (ss.vb_known >> slot & 1) && ss.vb[slot] == sp.buf && ss.vo[slot] == off) continue;
+        ss.vb[slot] = sp.buf; ss.vo[slot] = off; ss.vb_known |= 1u << slot;
+        vkCmdBindVertexBuffers(cb, slot, 1, &sp.buf, &off);
     }
 
     if (prof) prof_vtx += SDL_GetTicksNS() - prof_t2_;
@@ -10599,7 +10625,7 @@ static void exec_list(uint64_t handle, int depth) {
             int n = (int)r->x[0] > 16 ? 16 : (int)r->x[0];
             bool chg = n != st.nattrib || memcmp(st.attrib, x, n * 4) != 0;
             if (chg) vi_gen++;
-            if (!g_vk.dyn_vi) pipeline_dirty |= chg;
+            if (!g_vk.dyn_vi || (last_pipeline && last_pipeline->k.vi_fallback)) pipeline_dirty |= chg;
             st.nattrib = n;
             memcpy(st.attrib, x, n * 4);
             break;
@@ -10608,7 +10634,7 @@ static void exec_list(uint64_t handle, int depth) {
             int n = (int)r->x[0] > 16 ? 16 : (int)r->x[0];
             bool chg = n != st.nstream || memcmp(st.stream, x, n * 8) != 0;
             if (chg) vi_gen++;
-            if (!g_vk.dyn_vi) pipeline_dirty |= chg;
+            if (!g_vk.dyn_vi || (last_pipeline && last_pipeline->k.vi_fallback)) pipeline_dirty |= chg;
             st.nstream = n;
             memcpy(st.stream, x, n * 8);
             break;

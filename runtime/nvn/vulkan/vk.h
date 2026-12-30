@@ -56,6 +56,9 @@ typedef struct {
     bool eds2;                    // extended dynamic state 2 in use; without it, depth bias and primitive restart are
                                   // pipeline state (exec.c PipeKey.prim_restart)
     bool dyn_vi;                  // VK_EXT_vertex_input_dynamic_state in use: vertex attributes/bindings set dynamically
+#if defined(__linux__) && !defined(__ANDROID__)
+    PFN_vkCmdSetVertexInputEXT set_vertex_input;
+#endif
 #if defined(__ANDROID__) || (defined(__linux__) && !defined(__ANDROID__))
     bool map_placed;              // VK_EXT_map_memory_placed: the guest heap mapped as GPU memory (exec.c vk_heap_place)
     bool mem_fd;                  // VK_KHR_external_memory_fd: the same through an exported file mapped there (vk_heap_place)

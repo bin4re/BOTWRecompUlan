@@ -15,7 +15,67 @@ static VkFormat test_fmt_fn(uint32_t f) {
     return f == 0x25 ? VK_FORMAT_R8G8B8A8_UNORM : f == 0x2E ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R32G32B32_SFLOAT;
 }
 
+static void test_limited_bindings(void) {
+    VkPhysicalDeviceLimits lim = {.maxVertexInputBindings = 16, .maxVertexInputAttributes = 16,
+        .maxVertexInputAttributeOffset = 2047, .maxVertexInputBindingStride = 2048};
+    VkDynVi vi;
+    uint32_t attrs[17], streams[16][2];
+    for (uint32_t i = 0; i < 16; i++) {
+        attrs[i] = 0x25u | (i << 8);
+        streams[i][0] = 16;
+        streams[i][1] = i & 1;
+    }
+    attrs[16] = 0;
+    for (uint32_t real = 0; real < 65536; real++) {
+        uint32_t used = real | (1u << ZERO_BINDING);
+        assert(vk_vi_zero_slot(used, 17) == 16);
+        uint32_t slot = vk_vi_zero_slot(used, 16);
+        if (real == 65535) {
+            assert(slot == UINT32_MAX);
+            vk_build_dyn_vi(real, 16, attrs, 16, streams, true, test_fmt_fn, &vi, 1);
+            assert(vk_prepare_dyn_vi(&vi, &lim));  // full, but no constant needed
+            vk_build_dyn_vi(used, 17, attrs, 16, streams, true, test_fmt_fn, &vi, 2);
+            assert(!vk_prepare_dyn_vi(&vi, &lim));
+            continue;
+        }
+        assert(slot < 16 && !(real & (1u << slot)));
+        uint32_t saved = attrs[slot];
+        attrs[slot] = 0;
+        vk_build_dyn_vi(real | (1u << slot), 16, attrs, 16, streams, true, test_fmt_fn, &vi, 3);
+        attrs[slot] = saved;
+        assert(vk_prepare_dyn_vi(&vi, &lim) && vi.used_streams == used);
+        uint32_t seen = 0;
+        for (uint32_t i = 0; i < vi.nb; i++) {
+            uint32_t s = vi.vb[i].binding;
+            assert(s < 16 && !(seen & (1u << s)));
+            seen |= 1u << s;
+            assert(vi.vb[i].stride == (s == slot ? 0 : 16));
+            assert(vi.vb[i].inputRate == (s != slot && (s & 1) ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX));
+        }
+        assert(seen == (real | (1u << slot)) && vi.na == vi.nb);
+        for (uint32_t i = 0; i < vi.na; i++) assert(vi.va[i].binding == vi.va[i].location);
+    }
+    uint32_t sparse[] = {0, 0x25u | (15u << 8), 0};
+    vk_build_dyn_vi(7, 3, sparse, 16, streams, true, test_fmt_fn, &vi, 4);
+    assert(vk_prepare_dyn_vi(&vi, &lim));
+    assert(vi.nb == 2 && vi.va[0].binding == 14 && vi.va[1].binding == 15 && vi.va[2].binding == 14);
+    streams[15][1] = 2;
+    vk_build_dyn_vi(7, 3, sparse, 16, streams, true, test_fmt_fn, &vi, 5);
+    assert(!vk_prepare_dyn_vi(&vi, &lim));
+    streams[15][1] = 1;
+    streams[15][0] = 2049;
+    vk_build_dyn_vi(7, 3, sparse, 16, streams, true, test_fmt_fn, &vi, 6);
+    assert(!vk_prepare_dyn_vi(&vi, &lim));
+    streams[15][0] = 2048;
+    sparse[1] |= 2048u << 13;
+    vk_build_dyn_vi(7, 3, sparse, 16, streams, true, test_fmt_fn, &vi, 7);
+    assert(!vk_prepare_dyn_vi(&vi, &lim));
+    vk_build_dyn_vi(1u << 16, 0, NULL, 0, NULL, true, test_fmt_fn, &vi, 8);
+    assert(!vk_prepare_dyn_vi(&vi, &lim));
+}
+
 int main(void) {
+    test_limited_bindings();
     VkDynVi vi;
     uint32_t attribs[4] = {
         0x2Eu | (0u << 8) | (0u << 13),   // loc 0: stream 0, off 0

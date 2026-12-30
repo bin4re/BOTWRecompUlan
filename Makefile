@@ -172,6 +172,9 @@ test-ulan:
 	python3 -B tools/test_pipeline_cache_save.py
 
 test-ulan-vulkan:
+	@mkdir -p $(B)
+	$(CC) -std=c11 -Iruntime tools/test_dyn_vertex_input.c -o $(B)/test_dyn_vertex_input
+	$(B)/test_dyn_vertex_input
 	python3 -B tests/ulan/native/clock.py
 	python3 -B tests/ulan/native/render.py
 	python3 -B tools/test_pipeline_cache_save.py --vulkan

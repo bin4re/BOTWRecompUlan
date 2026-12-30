@@ -25,6 +25,33 @@ typedef struct {
     VkVertexInputBindingDescription2EXT vb[17];
 } VkDynVi;
 
+// Stream 16 is logical. A Vulkan device may expose exactly the 16 guest slots.
+// Keep guest indexing for copy bounds; only descriptors and bindings use this map.
+static inline uint32_t vk_vi_zero_slot(uint32_t used, uint32_t limit) {
+    if (limit > ZERO_BINDING) return ZERO_BINDING;
+    uint32_t free_slots = ((1u << limit) - 1u) & ~used;
+    return free_slots ? 31u - (uint32_t)__builtin_clz(free_slots) : UINT32_MAX;
+}
+
+// Called once on a freshly built layout, never on the cached (remapped) result.
+static inline bool vk_prepare_dyn_vi(VkDynVi *vi, const VkPhysicalDeviceLimits *lim) {
+    if (vi->na > lim->maxVertexInputAttributes || vi->nb > lim->maxVertexInputBindings) return false;
+    uint32_t zero = vk_vi_zero_slot(vi->used_streams, lim->maxVertexInputBindings);
+    for (uint32_t i = 0; i < vi->na; i++) {
+        VkVertexInputAttributeDescription2EXT *a = &vi->va[i];
+        if (a->binding == ZERO_BINDING) a->binding = zero;
+        if (a->binding >= lim->maxVertexInputBindings || a->location >= lim->maxVertexInputAttributes ||
+            a->offset > lim->maxVertexInputAttributeOffset) return false;
+    }
+    for (uint32_t i = 0; i < vi->nb; i++) {
+        VkVertexInputBindingDescription2EXT *b = &vi->vb[i];
+        if (b->binding == ZERO_BINDING) b->binding = zero;
+        if (b->binding >= lim->maxVertexInputBindings || b->stride > lim->maxVertexInputBindingStride ||
+            b->divisor > 1) return false;  // retain the static divisor path
+    }
+    return true;
+}
+
 static inline void vk_build_dyn_vi(uint32_t prog_attr_mask, int nattrib, const uint32_t *attrib,
                                    int nstream, const uint32_t (*stream)[2], bool have_divisor,
                                    VkFormat (*fmt_fn)(uint32_t), VkDynVi *out, uint64_t gen) {

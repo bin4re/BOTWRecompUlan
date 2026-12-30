@@ -122,6 +122,8 @@ bench plateau-heavy --sync-shaders --mrt-trace --out "$work/trace" --run
 - 首批 CPU 回放计到首次队列提交之前，不等同于第二批的 `record_ms`。对照时同时核对首批绘制数、跨帧间隙和整帧，见[第十七轮首批录制实测](../records/2026-12-30-02-rk3588-first-batch.md)。
 - 管线绑定数不等于着色器变化次数。对比布局变更、同句柄重新绑定和真实阶段内容时，参见[第十八轮管线切换归因](../records/2026-12-30-03-rk3588-pipeline-changes.md)。
 
+- 第十九轮的零值槽修复始终生效。Linux 日常启动可用 `LARECOMP_DYN_VI=1 ./run-botw.sh` 尝试动态输入，`LARECOMP_NO_DYN_VI=1` 优先禁用。基准启动器会清理外部 `LARECOMP_*`；不要将外层变量当作实际生效的证据。见[布局检查、实机对照和限制](../records/2026-12-30-04-rk3588-vertex-input.md)。
+
 ## 6. 故障处理
 
 先看单次目录中的 `start.log`、`v190/botwrecomp.log` 和 `test.scene.out/report.json`。若出现 `harness_error`，按失败阶段排查存档、位置、锁时和相机。未完成的目录会导致整组统计失败，请保留现场并对有效目录显式运行 `stats`。GPU 丢失时按 [PanVK 诊断指南](../../tools/ulan/panvk/README.md) 使用独立驱动复现。没有内核日志权限可以用 `--no-kernel`，不要以 root 运行游戏。
